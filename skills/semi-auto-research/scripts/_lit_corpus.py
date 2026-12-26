@@ -16,7 +16,6 @@ from typing import Any
 
 from _common import load_json, now_utc_iso, write_text_atomic
 from _lit_sources import (
-    _CROSSREF_VENUE_TITLE_THRESHOLD,
     _ascii,
     _batch_fetch_openalex_by_dois,
     _clean_authors,
@@ -24,6 +23,7 @@ from _lit_sources import (
     _fetch_arxiv_ids,
     _fetch_crossref_doi,
     _load_json_arg,
+    _merge_crossref_venue,
     _norm_title,
     _normalize_arxiv_id,
     _normalize_doi,
@@ -137,23 +137,17 @@ def _init_merged(rec: dict[str, Any]) -> dict[str, Any]:
     out["sources"] = [rec["source"]] if rec.get("source") else []
     out["source_ids"] = {rec["source"]: rec["id"]} if rec.get("source") and rec.get("id") else {}
     out["warnings"] = list(rec.get("warnings") or [])
+    out["doi_source"] = (rec.get("source") or "") if rec.get("doi") else ""
     out["doi_verified"] = str(rec.get("doi_verified") or "")
     out["rejected_doi"] = str(rec.get("rejected_doi") or "")
     return out
 
 
-def _find_merge_target(incoming: dict[str, Any], records: list[dict[str, Any]]) -> int | None:
-    inc_ep = incoming.get("eprint") or ""
-    inc_doi = (incoming.get("doi") or "").lower()
-    inc_norm = _norm_title(incoming.get("title") or "")
-    for idx, cur in enumerate(records):
-        if inc_ep and cur.get("eprint") == inc_ep:
-            return idx
-    if inc_doi:
-        for idx, cur in enumerate(records):
-            if (cur.get("doi") or "").lower() == inc_doi and _title_ratio(cur.get("title") or "", incoming.get("title") or "") >= _TITLE_MERGE_THRESHOLD:
-                return idx
-    return next((idx for idx, cur in enumerate(records) if inc_norm and _norm_title(cur.get("title") or "") == inc_norm), None)
+def _snapshot_record(rec: dict[str, Any]) -> dict[str, Any]:
+    return {
+        k: (list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v)
+        for k, v in rec.items()
+    }
 
 
 def _is_placeholder_date(date_str: str) -> bool:
@@ -168,8 +162,16 @@ def _is_self_arxiv_doi(rec: dict[str, Any], doi: str) -> bool:
     return _normalize_arxiv_id(norm_doi[len(_ARXIV_SELF_DOI_PREFIX):]) == eprint
 
 
+def _is_trusted_official_doi(rec: dict[str, Any]) -> bool:
+    if rec.get("doi_source") not in _OFFICIAL_SOURCES:
+        return False
+    if any(str(w).startswith("doi_conflict:") for w in (rec.get("warnings") or [])):
+        return False
+    return not _is_preprint_venue(_collapse(rec.get("venue") or ""), str(rec.get("source_type") or ""))
+
+
 def _merge_two(cur: dict[str, Any], inc: dict[str, Any]) -> bool:
-    before = json.dumps(cur, sort_keys=True, ensure_ascii=False)
+    before = _snapshot_record(cur)
     src = inc.get("source") or ""
     if src and src not in cur["sources"]:
         cur["sources"].append(src)
@@ -233,40 +235,94 @@ def _merge_two(cur: dict[str, Any], inc: dict[str, Any]) -> bool:
 
     inc_doi = _normalize_doi(inc.get("doi") or "") if inc.get("doi") else ""
     cur_doi = _normalize_doi(cur.get("doi") or "") if cur.get("doi") else ""
-    if inc_doi and inc_doi != cur.get("rejected_doi"):
+    cur_doi_source = str(cur.get("doi_source") or (cur.get("source") if cur_doi else "") or "")
+    if inc_doi and inc_doi.lower() != str(cur.get("rejected_doi") or "").lower():
         if not cur_doi:
             cur["doi"] = inc_doi
-        elif inc_doi.lower() != cur_doi.lower():
-            if src in _OFFICIAL_SOURCES and cur.get("source") not in _OFFICIAL_SOURCES:
+            cur["doi_source"] = src
+            cur["doi_verified"] = ""
+        elif inc_doi.lower() == cur_doi.lower():
+            if src in _OFFICIAL_SOURCES and cur_doi_source not in _OFFICIAL_SOURCES:
+                cur["doi_source"] = src
+        else:
+            cur_is_self = _is_self_arxiv_doi(cur, cur_doi)
+            inc_is_self = _is_self_arxiv_doi(cur, inc_doi) or _is_self_arxiv_doi(inc, inc_doi)
+            if cur_is_self and not inc_is_self:
+                cur["doi"] = inc_doi
+                cur["doi_source"] = src
+                cur["doi_verified"] = ""
+            elif inc_is_self and not cur_is_self:
+                # Never overwrite a publisher DOI with a self-arXiv DOI; let DOI verification validate it.
+                pass
+            elif src in _OFFICIAL_SOURCES and cur_doi_source not in _OFFICIAL_SOURCES:
                 msg = f"doi_conflict: replaced '{cur_doi}' with official '{inc_doi}'"
                 cur["doi"] = inc_doi
+                cur["doi_source"] = src
+                cur["doi_verified"] = ""
+                if msg not in cur["warnings"]:
+                    cur["warnings"].append(msg)
             else:
                 msg = f"doi_conflict: kept '{cur_doi}', ignored '{inc_doi}'"
-            if msg not in cur["warnings"]:
-                cur["warnings"].append(msg)
+                if msg not in cur["warnings"]:
+                    cur["warnings"].append(msg)
     if inc.get("url") and (not cur.get("url") or (src in _OFFICIAL_SOURCES and cur.get("doi") == inc_doi)):
         cur["url"] = inc["url"]
     if src in _PROVENANCE_PRIORITY:
         cur_prov = cur.get("source") or ""
         if cur_prov not in _PROVENANCE_PRIORITY or _PROVENANCE_PRIORITY.index(src) < _PROVENANCE_PRIORITY.index(cur_prov):
             cur["source"], cur["id"] = src, inc.get("id") or cur.get("id") or ""
-    return json.dumps(cur, sort_keys=True, ensure_ascii=False) != before
+    return cur != before
+
+
+def _index_record(idx: int, rec: dict[str, Any], by_eprint: dict[str, int],
+                  by_norm_title: dict[str, int], by_doi: dict[str, list[int]]) -> None:
+    ep = rec.get("eprint") or ""
+    if ep and ep not in by_eprint:
+        by_eprint[ep] = idx
+    norm = _norm_title(rec.get("title") or "")
+    if norm and norm not in by_norm_title:
+        by_norm_title[norm] = idx
+    doi = (rec.get("doi") or "").lower()
+    if doi:
+        bucket = by_doi.setdefault(doi, [])
+        if idx not in bucket:
+            bucket.append(idx)
 
 
 def _merge_into_records(records: list[dict[str, Any]], incoming: list[dict[str, Any]],
                         catalog: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[int], list[int]]:
+    by_eprint: dict[str, int] = {}
+    by_norm_title: dict[str, int] = {}
+    by_doi: dict[str, list[int]] = {}
+    for idx, cur in enumerate(records):
+        _index_record(idx, cur, by_eprint, by_norm_title, by_doi)
+
     added, updated = [], []
     for rec in incoming:
-        if not rec.get("title"):
+        title = rec.get("title") or ""
+        if not title:
             continue
-        target = _find_merge_target(rec, records)
+        inc_ep = rec.get("eprint") or ""
+        inc_doi = (rec.get("doi") or "").lower()
+        inc_norm = _norm_title(title)
+        target = by_eprint.get(inc_ep) if inc_ep else None
+        if target is None and inc_doi:
+            for cand in by_doi.get(inc_doi, ()):
+                if _title_ratio(records[cand].get("title") or "", title) >= _TITLE_MERGE_THRESHOLD:
+                    target = cand
+                    break
+        if target is None and inc_norm:
+            target = by_norm_title.get(inc_norm)
         if target is None:
             merged = _classify_venue(_init_merged(rec), catalog)
+            new_idx = len(records)
             records.append(merged)
-            added.append(len(records) - 1)
+            _index_record(new_idx, merged, by_eprint, by_norm_title, by_doi)
+            added.append(new_idx)
         else:
             changed = _merge_two(records[target], rec)
             _classify_venue(records[target], catalog)
+            _index_record(target, records[target], by_eprint, by_norm_title, by_doi)
             if changed and target not in updated and target not in added:
                 updated.append(target)
     return records, added, updated
@@ -296,11 +352,9 @@ def _apply_doi_check(rec: dict[str, Any], doi: str, remote: dict[str, Any],
     return res
 
 
-def _verify_record_doi(rec: dict[str, Any], key: str | None, timeout: int, fixture: dict[str, Any] | None,
-                       catalog: list[dict[str, Any]], contact_email: str | None = None) -> dict[str, Any]:
-    doi = _normalize_doi(rec.get("doi") or "") if rec.get("doi") else ""
-    if not doi:
-        return {"local_id": rec.get("local_id"), "status": "no_doi"}
+def _skip_doi_check(rec: dict[str, Any], doi: str, force: bool = False) -> dict[str, Any] | None:
+    if force:
+        return None
     if rec.get("doi_verified") == "verified":
         return {"local_id": rec.get("local_id"), "doi": doi, "status": "already_verified"}
     sources = set(rec.get("sources") or ([rec["source"]] if rec.get("source") else []))
@@ -308,6 +362,22 @@ def _verify_record_doi(rec: dict[str, Any], key: str | None, timeout: int, fixtu
         rec["doi_verified"] = "verified"
         return {"local_id": rec.get("local_id"), "doi": doi, "status": "verified",
                 "similarity": 1.0, "source": "arxiv_self_doi"}
+    if _is_trusted_official_doi(rec):
+        rec["doi_verified"] = "verified"
+        return {"local_id": rec.get("local_id"), "doi": doi, "status": "verified",
+                "similarity": 1.0, "source": "official_trusted"}
+    return None
+
+
+def _verify_record_doi(rec: dict[str, Any], key: str | None, timeout: int, fixture: dict[str, Any] | None,
+                       catalog: list[dict[str, Any]], contact_email: str | None = None,
+                       force: bool = False) -> dict[str, Any]:
+    doi = _normalize_doi(rec.get("doi") or "") if rec.get("doi") else ""
+    if not doi:
+        return {"local_id": rec.get("local_id"), "status": "no_doi"}
+    skipped = _skip_doi_check(rec, doi, force=force)
+    if skipped is not None:
+        return skipped
     try:
         resolved, oa_err = _resolve_single_doi(doi, key, timeout, fixture, contact_email=contact_email)
     except ValueError as exc:
@@ -363,15 +433,8 @@ def _resolve_dois_batch(dois: list[str], key: str | None, timeout: int, fixture:
         oa_rec = oa_map.get(low)
         cr_rec = cr_map.get(low)
         if oa_rec is not None:
-            if (
-                cr_rec is not None
-                and not _collapse(oa_rec.get("venue") or "")
-                and _collapse(cr_rec.get("venue") or "")
-                and _title_ratio(cr_rec.get("title") or "", oa_rec.get("title") or "") >= _CROSSREF_VENUE_TITLE_THRESHOLD
-            ):
-                oa_rec["venue"] = cr_rec["venue"]
-                if cr_rec.get("entry_type") in ("inproceedings", "article"):
-                    oa_rec["entry_type"] = cr_rec["entry_type"]
+            if cr_rec is not None:
+                _merge_crossref_venue(oa_rec, cr_rec)
             final[low] = oa_rec
         elif cr_rec is not None:
             final[low] = cr_rec
@@ -383,7 +446,7 @@ def _resolve_dois_batch(dois: list[str], key: str | None, timeout: int, fixture:
 
 def _verify_records_dois(records: list[dict[str, Any]], key: str | None, timeout: int,
                          fixture: dict[str, Any] | None, catalog: list[dict[str, Any]],
-                         contact_email: str | None = None) -> list[dict[str, Any]]:
+                         contact_email: str | None = None, force: bool = False) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     need_http: list[tuple[dict[str, Any], str]] = []
     for rec in records:
@@ -391,14 +454,9 @@ def _verify_records_dois(records: list[dict[str, Any]], key: str | None, timeout
         if not doi:
             results.append({"local_id": rec.get("local_id"), "status": "no_doi"})
             continue
-        if rec.get("doi_verified") == "verified":
-            results.append({"local_id": rec.get("local_id"), "doi": doi, "status": "already_verified"})
-            continue
-        sources = set(rec.get("sources") or ([rec["source"]] if rec.get("source") else []))
-        if _is_self_arxiv_doi(rec, doi) and bool({"arxiv", "openalex"} & sources):
-            rec["doi_verified"] = "verified"
-            results.append({"local_id": rec.get("local_id"), "doi": doi, "status": "verified",
-                            "similarity": 1.0, "source": "arxiv_self_doi"})
+        skipped = _skip_doi_check(rec, doi, force=force)
+        if skipped is not None:
+            results.append(skipped)
             continue
         need_http.append((rec, doi))
 
@@ -406,7 +464,8 @@ def _verify_records_dois(records: list[dict[str, Any]], key: str | None, timeout
         return results
     if fixture is not None or len(need_http) == 1:
         for rec, _ in need_http:
-            results.append(_verify_record_doi(rec, key, timeout, fixture, catalog, contact_email=contact_email))
+            results.append(_verify_record_doi(rec, key, timeout, fixture, catalog,
+                                              contact_email=contact_email, force=force))
         return results
 
     resolved_map, errs, batch_err = _resolve_dois_batch(
@@ -428,56 +487,34 @@ def _verify_records_dois(records: list[dict[str, Any]], key: str | None, timeout
             results.append({"local_id": rec.get("local_id"), "doi": doi, "status": "error", "error": err_msg})
 
     for rec, _ in fallback_checks:
-        results.append(_verify_record_doi(rec, key, timeout, None, catalog, contact_email=contact_email))
+        results.append(_verify_record_doi(rec, key, timeout, None, catalog,
+                                          contact_email=contact_email, force=force))
     return results
 
 
-def _enrich_arxiv_only_records(records: list[dict[str, Any]], timeout: int, fixture: dict[str, Any] | None,
-                               catalog: list[dict[str, Any]], limit: int = 80) -> tuple[list[str], str | None]:
-    """Batch-enrich OpenAlex-only records that carry an arXiv ID with arXiv comments and exact dates."""
-    candidates = [r for r in records if r.get("eprint") and "arxiv" not in (r.get("sources") or [])]
-    if not candidates:
-        return [], None
-    candidates.sort(
-        key=lambda r: (
-            r.get("venue_status") == "preprint",
-            _is_placeholder_date(str(r.get("published") or "")),
-            r.get("cited_by_count") or 0,
-        ),
-        reverse=True,
-    )
-    targets = candidates[:max(1, limit)]
-    arx_ids = [_normalize_arxiv_id(r["eprint"]) for r in targets]
-    try:
-        items = _fetch_arxiv_ids(arx_ids, timeout, fixture)
-    except (urllib.error.URLError, TimeoutError, ET.ParseError, OSError, ValueError) as exc:
-        return [], str(exc)
-    arx_hits = {_normalize_arxiv_id(it.get("eprint") or ""): it for it in items if it.get("eprint")}
-    enriched_eprints: list[str] = []
+def _apply_cross_enrichment(targets: list[dict[str, Any]], hits: dict[str, dict[str, Any]],
+                            key_fn: Any, catalog: list[dict[str, Any]], id_field: str) -> list[str]:
+    enriched: list[str] = []
     seen: set[str] = set()
     for rec in targets:
-        ep = _normalize_arxiv_id(rec["eprint"])
-        inc = arx_hits.get(ep)
+        inc = hits.get(key_fn(rec))
         if inc and _title_ratio(inc.get("title") or "", rec.get("title") or "") >= _TITLE_MERGE_THRESHOLD:
             if _merge_two(rec, inc):
                 _classify_venue(rec, catalog)
-                if ep not in seen:
-                    enriched_eprints.append(ep)
-                    seen.add(ep)
-    return enriched_eprints, None
+                ident = rec.get(id_field)
+                if ident and ident not in seen:
+                    enriched.append(ident)
+                    seen.add(ident)
+    return enriched
 
 
-def _enrich_records(records: list[dict[str, Any]], key: str | None, timeout: int,
-                    fixture: dict[str, Any] | None, catalog: list[dict[str, Any]],
-                    contact_email: str | None = None) -> tuple[list[str], dict[str, str]]:
-    """Cross-enrich arXiv-only records from OpenAlex (citations/DOIs) and OpenAlex-only records from arXiv (comments/dates)."""
-    need_oa = [r for r in records if r.get("eprint") and "openalex" not in (r.get("sources") or [])]
-    need_arx = [r for r in records if r.get("eprint") and "arxiv" not in (r.get("sources") or [])]
+def _fetch_cross_enrichment(need_oa: list[dict[str, Any]], need_arx: list[dict[str, Any]],
+                            key: str | None, timeout: int, fixture: dict[str, Any] | None,
+                            contact_email: str | None = None,
+                            arxiv_pause_remaining: float = 0.0) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, str]]:
     oa_dois = [f"{_ARXIV_SELF_DOI_PREFIX}{_normalize_arxiv_id(r['eprint'])}" for r in need_oa]
     arx_ids = [_normalize_arxiv_id(r["eprint"]) for r in need_arx]
     errors: dict[str, str] = {}
-    oa_hits: dict[str, dict[str, Any]] = {}
-    arx_hits: dict[str, dict[str, Any]] = {}
 
     def _run_oa() -> tuple[dict[str, dict[str, Any]], str | None]:
         return _batch_fetch_openalex_by_dois(oa_dois, key, timeout, fixture, contact_email=contact_email)
@@ -485,10 +522,12 @@ def _enrich_records(records: list[dict[str, Any]], key: str | None, timeout: int
     def _run_arx() -> tuple[dict[str, dict[str, Any]], str | None]:
         if not arx_ids:
             return {}, None
+        if fixture is None and arxiv_pause_remaining > 0:
+            time.sleep(arxiv_pause_remaining)
         try:
             items = _fetch_arxiv_ids(arx_ids, timeout, fixture)
             return {_normalize_arxiv_id(it.get("eprint") or ""): it for it in items if it.get("eprint")}, None
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, TimeoutError, ET.ParseError, OSError, ValueError) as exc:
             return {}, str(exc)
 
     if fixture is None and need_oa and need_arx:
@@ -504,28 +543,74 @@ def _enrich_records(records: list[dict[str, Any]], key: str | None, timeout: int
         errors["enrich_openalex"] = oa_err
     if arx_err:
         errors["enrich_arxiv"] = arx_err
+    return oa_hits, arx_hits, errors
 
-    enriched_ids: list[str] = []
-    seen: set[str] = set()
-    for rec in need_oa:
-        ep = _normalize_arxiv_id(rec["eprint"])
-        inc = oa_hits.get(f"{_ARXIV_SELF_DOI_PREFIX}{ep}".lower())
-        if inc and _title_ratio(inc.get("title") or "", rec.get("title") or "") >= _TITLE_MERGE_THRESHOLD:
-            if _merge_two(rec, inc):
-                _classify_venue(rec, catalog)
-                if rec.get("local_id") and rec["local_id"] not in seen:
-                    enriched_ids.append(rec["local_id"])
-                    seen.add(rec["local_id"])
-    for rec in need_arx:
-        ep = _normalize_arxiv_id(rec["eprint"])
-        inc = arx_hits.get(ep)
-        if inc and _title_ratio(inc.get("title") or "", rec.get("title") or "") >= _TITLE_MERGE_THRESHOLD:
-            if _merge_two(rec, inc):
-                _classify_venue(rec, catalog)
-                if rec.get("local_id") and rec["local_id"] not in seen:
-                    enriched_ids.append(rec["local_id"])
-                    seen.add(rec["local_id"])
-    return enriched_ids, errors
+
+def _auto_enrich_harvest(records: list[dict[str, Any]], key: str | None, timeout: int,
+                         fixture: dict[str, Any] | None, catalog: list[dict[str, Any]], *,
+                         enrich_arxiv: bool = True, arxiv_limit: int = 80,
+                         enrich_openalex: bool = True, openalex_limit: int = 80,
+                         arxiv_pause_remaining: float = 0.0,
+                         contact_email: str | None = None) -> tuple[list[str], list[str], dict[str, str]]:
+    """Concurrently enrich OpenAlex-only hits from arXiv and arXiv-only hits from OpenAlex."""
+    need_arx: list[dict[str, Any]] = []
+    if enrich_arxiv:
+        need_arx = [r for r in records if r.get("eprint") and "arxiv" not in (r.get("sources") or [])]
+        need_arx.sort(
+            key=lambda r: (
+                r.get("venue_status") == "preprint",
+                _is_placeholder_date(str(r.get("published") or "")),
+                r.get("cited_by_count") or 0,
+            ),
+            reverse=True,
+        )
+        need_arx = need_arx[:max(1, arxiv_limit)]
+
+    need_oa: list[dict[str, Any]] = []
+    if enrich_openalex:
+        need_oa = [r for r in records if r.get("eprint") and "openalex" not in (r.get("sources") or [])]
+        need_oa.sort(
+            key=lambda r: (
+                r.get("venue_tier") in ("ccf_a", "top_ai"),
+                r.get("published") or "",
+            ),
+            reverse=True,
+        )
+        need_oa = need_oa[:max(1, openalex_limit)]
+
+    if not need_arx and not need_oa:
+        return [], [], {}
+    oa_hits, arx_hits, errors = _fetch_cross_enrichment(
+        need_oa, need_arx, key, timeout, fixture,
+        contact_email=contact_email, arxiv_pause_remaining=arxiv_pause_remaining,
+    )
+    enriched_arx = _apply_cross_enrichment(
+        need_arx, arx_hits, lambda r: _normalize_arxiv_id(r["eprint"]), catalog, "eprint",
+    )
+    enriched_oa = _apply_cross_enrichment(
+        need_oa, oa_hits, lambda r: f"{_ARXIV_SELF_DOI_PREFIX}{_normalize_arxiv_id(r['eprint'])}".lower(), catalog, "eprint",
+    )
+    return enriched_arx, enriched_oa, errors
+
+
+def _enrich_records(records: list[dict[str, Any]], key: str | None, timeout: int,
+                    fixture: dict[str, Any] | None, catalog: list[dict[str, Any]],
+                    contact_email: str | None = None) -> tuple[list[str], dict[str, str]]:
+    """Cross-enrich arXiv-only records from OpenAlex (citations/DOIs) and OpenAlex-only records from arXiv (comments/dates)."""
+    need_oa = [r for r in records if r.get("eprint") and "openalex" not in (r.get("sources") or [])]
+    need_arx = [r for r in records if r.get("eprint") and "arxiv" not in (r.get("sources") or [])]
+    if not need_oa and not need_arx:
+        return [], {}
+    oa_hits, arx_hits, errors = _fetch_cross_enrichment(
+        need_oa, need_arx, key, timeout, fixture, contact_email=contact_email,
+    )
+    ids_oa = _apply_cross_enrichment(
+        need_oa, oa_hits, lambda r: f"{_ARXIV_SELF_DOI_PREFIX}{_normalize_arxiv_id(r['eprint'])}".lower(), catalog, "local_id",
+    )
+    ids_arx = _apply_cross_enrichment(
+        need_arx, arx_hits, lambda r: _normalize_arxiv_id(r["eprint"]), catalog, "local_id",
+    )
+    return list(dict.fromkeys(ids_oa + ids_arx)), errors
 
 
 # ---------------------------------------------------------------- scoring, views & sessions
@@ -618,10 +703,37 @@ def _format_compact_tsv(rows: list[dict[str, Any]], header_lines: list[str] | No
     return "\n".join(out)
 
 
+_KEYWORD_FIELD_MAP = {
+    "title": "title",
+    "abstract": "summary",
+    "summary": "summary",
+    "comment": "comment",
+    "venue": "canonical_venue",
+}
+_DEFAULT_KEYWORD_KEYS = ("title", "summary", "comment", "canonical_venue")
+
+
+def _resolve_keyword_keys(keyword_fields: str | None) -> tuple[str, ...]:
+    if not keyword_fields or not keyword_fields.strip():
+        return _DEFAULT_KEYWORD_KEYS
+    keys: list[str] = []
+    bad: list[str] = []
+    for raw in _split_csv(keyword_fields):
+        mapped = _KEYWORD_FIELD_MAP.get(raw.lower())
+        if mapped is None:
+            bad.append(raw)
+        elif mapped not in keys:
+            keys.append(mapped)
+    if bad:
+        raise ValueError(f"Unsupported keyword field(s): {', '.join(bad)} (use title, abstract, comment, venue)")
+    return tuple(keys) if keys else _DEFAULT_KEYWORD_KEYS
+
+
 def _filter_records(records: list[dict[str, Any]], tier: str | None = None, status: str | None = None,
                     min_score: float | None = None, year_from: int | None = None, year_to: int | None = None,
                     venue_year_from: int | None = None, venue_year_to: int | None = None,
                     keyword: str | None = None, keyword_any: str | None = None,
+                    keyword_fields: str | None = None, exclude_keyword: str | None = None,
                     has_eprint: bool = False, exclude_hosts: str | None = None,
                     exclude_non_arxiv_preprints: bool = False,
                     exclude_artifacts: bool = True, sort_by: str = "score") -> list[dict[str, Any]]:
@@ -629,6 +741,9 @@ def _filter_records(records: list[dict[str, Any]], tier: str | None = None, stat
     statuses = {s.strip().lower() for s in _split_csv(status)}
     kw = (keyword or "").strip().lower()
     kw_any = [k.strip().lower() for k in _split_csv(keyword_any) if k.strip()]
+    kw_keys = _resolve_keyword_keys(keyword_fields)
+    ex_kw = [k.strip().lower() for k in _split_csv(exclude_keyword) if k.strip()]
+    ex_kw_keys = kw_keys if (keyword_fields and keyword_fields.strip()) else ("title", "summary")
     ex_hosts = [h.strip().lower() for h in _split_csv(exclude_hosts) if h.strip()]
     out: list[dict[str, Any]] = []
     for rec in records:
@@ -668,10 +783,14 @@ def _filter_records(records: list[dict[str, Any]], tier: str | None = None, stat
             if any(h in host_hay for h in ex_hosts):
                 continue
         if kw or kw_any:
-            hay = " ".join((str(rec.get("title") or ""), str(rec.get("summary") or ""), str(rec.get("comment") or ""), str(rec.get("canonical_venue") or ""))).lower()
+            hay = " ".join(str(rec.get(k) or "") for k in kw_keys).lower()
             if kw and kw not in hay:
                 continue
             if kw_any and not any(k in hay for k in kw_any):
+                continue
+        if ex_kw:
+            ex_hay = " ".join(str(rec.get(k) or "") for k in ex_kw_keys).lower()
+            if any(k in ex_hay for k in ex_kw):
                 continue
         out.append(rec)
     if sort_by == "date":
@@ -800,21 +919,31 @@ def _normalize_sort_list(raw: Any, allowed: tuple[str, ...], default: list[str])
     return out or list(default)
 
 
-def _build_plan_specs(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+def _build_plan_specs(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, int]:
     raw_facets = plan.get("facets") if isinstance(plan.get("facets"), dict) else {}
     facets = {str(k): [str(x).strip() for x in v if str(x).strip()]
               for k, v in raw_facets.items() if isinstance(v, list) and any(str(x).strip() for x in v)}
     explicit = [str(q).strip() for q in plan.get("queries") or [] if str(q).strip()]
     extras = [str(q).strip() for q in plan.get("extra_queries") or [] if str(q).strip()]
     tiers = [str(t).strip().lower() for t in plan.get("venue_tiers") or ["ccf_a", "top_ai", "preprint"]]
-    max_q = max(1, int(plan.get("max_queries_per_source") or 4))
+    legacy_max = plan.get("max_queries_per_source")
+    base_arxiv = int(legacy_max) if legacy_max is not None else 3
+    base_oa = int(legacy_max) if legacy_max is not None else 6
+    max_arxiv = max(1, int(plan["max_arxiv_queries"]) if plan.get("max_arxiv_queries") is not None else base_arxiv)
+    max_openalex = max(1, int(plan["max_openalex_queries"]) if plan.get("max_openalex_queries") is not None else base_oa)
     facet_lists = list(facets.values())
 
     arxiv_expr = " AND ".join("(" + " OR ".join(f"all:{_quote_phrase(t)}" for t in grp[:6]) + ")" for grp in facet_lists[:3]) if facet_lists else (explicit[0] if explicit else "")
     oa_expr = " AND ".join("(" + " OR ".join(_quote_phrase(t) for t in grp[:6]) + ")" for grp in facet_lists[:3]) if facet_lists else (explicit[0] if explicit else "")
     tail = extras + (explicit if facet_lists else explicit[1:])
 
-    arxiv_sorts = _normalize_sort_list(plan.get("arxiv_core_sorts"), ("date", "relevance"), ["date", "relevance"])
+    year_from, year_to = plan.get("year_from"), plan.get("year_to")
+    default_arxiv_sorts = (
+        ["relevance"]
+        if year_from is not None and year_to is not None and str(year_from) == str(year_to)
+        else ["date", "relevance"]
+    )
+    arxiv_sorts = _normalize_sort_list(plan.get("arxiv_core_sorts"), ("date", "relevance"), default_arxiv_sorts)
     arxiv_tag_map = {"date": "recent", "relevance": "relevance"}
     arxiv_specs: list[dict[str, Any]] = []
     if arxiv_expr:
@@ -836,24 +965,26 @@ def _build_plan_specs(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list[
     if oa_expr:
         oa_specs += [{"query": oa_expr, "field": "title_and_abstract", "sort_by": s, "tag": oa_tag_map[s]} for s in oa_sorts]
     oa_specs += [{"query": eq, "field": "title_and_abstract", "sort_by": "relevance", "tag": "extra"} for eq in tail]
-    return arxiv_specs, oa_specs, max_q
+    return arxiv_specs, oa_specs, max_arxiv, max_openalex
 
 
 def _count_uncapped_plan_queries(plan: dict[str, Any]) -> dict[str, int]:
-    arxiv_specs, oa_specs, _ = _build_plan_specs(plan)
+    arxiv_specs, oa_specs, _, _ = _build_plan_specs(plan)
     return {"arxiv": len(arxiv_specs), "openalex": len(oa_specs)}
 
 
 def _compile_plan_queries(plan: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
-    arxiv_specs, oa_specs, max_q = _build_plan_specs(plan)
+    arxiv_specs, oa_specs, max_arxiv, max_openalex = _build_plan_specs(plan)
 
-    def _cap(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _cap(specs: list[dict[str, Any]], max_q: int) -> list[dict[str, Any]]:
         if len(specs) <= max_q:
             return specs
-        ext, core = [s for s in specs if s.get("tag") == "extra"], [s for s in specs if s.get("tag") != "extra"]
-        return core[:max_q - 1] + ext[:1] if ext and max_q >= 2 else specs[:max_q]
+        ext = [s for s in specs if s.get("tag") == "extra"]
+        core = [s for s in specs if s.get("tag") != "extra"]
+        kept_core = core[:max_q - 1] if (ext and max_q >= 2) else core[:max_q]
+        return kept_core + ext[:max(0, max_q - len(kept_core))]
 
-    return {"arxiv": _cap(arxiv_specs), "openalex": _cap(oa_specs)}
+    return {"arxiv": _cap(arxiv_specs, max_arxiv), "openalex": _cap(oa_specs, max_openalex)}
 
 
 def _parse_web_records(spec: str) -> list[dict[str, Any]]:

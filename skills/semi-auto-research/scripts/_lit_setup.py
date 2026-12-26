@@ -23,6 +23,21 @@ from _common import (
 from _lit_sources import _fetch_json_with_429
 
 
+_RATE_LIMIT_KEYS = (
+    "daily_budget_usd", "daily_used_usd", "daily_remaining_usd",
+    "credits_limit", "credits_used", "credits_remaining",
+    "resets_at", "resets_in_seconds",
+)
+
+
+def _compact_rate_limit(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    inner = raw.get("rate_limit") if isinstance(raw.get("rate_limit"), dict) else raw
+    compact = {k: inner[k] for k in _RATE_LIMIT_KEYS if k in inner}
+    return compact if compact else inner
+
+
 def _openalex_setup_hint(reason: str) -> dict[str, Any]:
     cfg_path = user_config_path().as_posix()
     return {
@@ -114,12 +129,14 @@ def _handle_setup(raw_key: str | None, raw_email: str | None, check: bool = Fals
         result["ready_for_harvest"] = bool(chk.get("ready_for_harvest"))
         result["missing_requirements"] = chk.get("missing_requirements", [])
         result["rate_limit"] = chk.get("rate_limit")
-        result["check_result"] = chk
+        if chk.get("openalex_error"):
+            result["openalex_error"] = chk["openalex_error"]
     return result
 
 
-def _handle_check_openalex(explicit_key: str | None, timeout: int, fixture: dict[str, Any] | None) -> dict[str, Any]:
-    key, key_source = resolve_openalex_api_key(explicit_key)
+def _handle_check_openalex(explicit_key: str | None, timeout: int, fixture: dict[str, Any] | None,
+                           resolved_key: tuple[str | None, str] | None = None) -> dict[str, Any]:
+    key, key_source = resolved_key if resolved_key is not None else resolve_openalex_api_key(explicit_key)
     cfg_path = user_config_path().as_posix()
     if key_source == "none" or not key:
         hint = _openalex_setup_hint("not_configured")
@@ -138,15 +155,18 @@ def _handle_check_openalex(explicit_key: str | None, timeout: int, fixture: dict
                     "masked_key": mask_secret(key), "config_path": cfg_path, "error": str(exc),
                     "setup_url": OPENALEX_SETUP_URL}
     return {"ok": True, "configured": True, "source": key_source, "key_source": key_source,
-            "masked_key": mask_secret(key), "config_path": cfg_path, "rate_limit": rate_limit}
+            "masked_key": mask_secret(key), "config_path": cfg_path, "rate_limit": _compact_rate_limit(rate_limit)}
 
 
 def _handle_check_pipeline(explicit_key: str | None, explicit_email: str | None,
                            timeout: int, fixture: dict[str, Any] | None) -> dict[str, Any]:
-    oa_res = _handle_check_openalex(explicit_key, timeout, fixture)
     gate = _check_initial_gate(explicit_key, explicit_email)
+    oa_res = _handle_check_openalex(
+        explicit_key, timeout, fixture,
+        resolved_key=(gate["key"], gate["key_source"]),
+    )
     ready = bool(oa_res.get("ok") and gate["email_ok"])
-    return {
+    out: dict[str, Any] = {
         "ok": ready, "ready_for_harvest": ready, "configured": bool(oa_res.get("configured")),
         "openalex_key_configured": bool(oa_res.get("configured")),
         "openalex_key_source": oa_res.get("key_source", "none"),
@@ -155,5 +175,8 @@ def _handle_check_pipeline(explicit_key: str | None, explicit_email: str | None,
         "contact_email_source": gate["email_source"],
         "config_path": oa_res.get("config_path", user_config_path().as_posix()),
         "rate_limit": oa_res.get("rate_limit"),
-        "missing_requirements": gate["missing"], "setup_hints": gate["hints"], "openalex": oa_res,
+        "missing_requirements": gate["missing"], "setup_hints": gate["hints"],
     }
+    if oa_res.get("error"):
+        out["openalex_error"] = oa_res["error"]
+    return out

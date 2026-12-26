@@ -38,30 +38,34 @@
        "per_query_limit": 25
      }
      ```
-     Run `lit_search.py harvest --plan - --format tsv`. It queries arXiv (configurable `arxiv_core_sorts` + facet-scoped
-     venue-comment sweep) and OpenAlex concurrently, filters repository artifacts by default, auto-runs a single
-     batched arXiv `id_list` call to recover acceptance comments and exact dates for OpenAlex-only hits, tags venues
-     against `assets/venues.json` plus DOI patterns, stores the full corpus in a temp `session.json`, and prints a
-     compact TSV table (`id`, `date`, `tier`, `venue`, `cites`, `score`, `eprint`, `doi`, `title`, `warnings`;
-     self-arXiv DOIs omitted when `eprint` is shown). Slice the session with:
-     `lit_search.py list --session <session_path> --tier ccf_a,top_ai --keyword-any fault,repair,drift --exclude-non-arxiv-preprints --format tsv`.
+     Run `lit_search.py harvest --plan - --format tsv`. It queries arXiv (decoupled default cap `3`, single-year
+     `relevance` sort + facet-scoped venue-comment sweep) and OpenAlex (default cap `6`, `select=` projection)
+     concurrently, filters repository artifacts by default, auto-runs concurrent bi-directional enrichment (batched
+     arXiv `id_list` for OpenAlex-only hits + batched OpenAlex DOI lookup for arXiv-only hits), tags venues against
+     `assets/venues.json` plus DOI patterns and arXiv track comments, stores the full corpus in a temp `session.json`,
+     and prints a compact TSV table (`id`, `date`, `tier`, `venue`, `cites`, `score`, `eprint`, `doi`, `title`,
+     `warnings`; self-arXiv DOIs omitted when `eprint` is shown, and `extra_ccf_a_beyond_top` listed when CCF-A rows
+     rank past `--top 50`). Slice the session with:
+     `lit_search.py list --session <session_path> --tier ccf_a,top_ai --title-only --keyword-any fault,repair,drift --exclude-keyword survey --exclude-non-arxiv-preprints --format tsv`.
      Include at least 1 broad non-phrase `extra_query` alongside exact phrase facets to avoid missing variant terms
-     (e.g., `SkillBank`, `skill-augmented`). Note `max_queries_per_source` defaults to `4` (dropped extras appear in
-     `stats.dropped_queries`).
-   - **Step 2.3 — Bounded harness web supplement.** Review the compact table and coverage breakdown. Run
-     only 2–4 targeted harness web searches (e.g., `search_web` / WebSearch) for blind spots such as freshly
+     (e.g., `SkillBank`, `skill-augmented`). Dropped extras appear in `stats.dropped_queries`.
+   - **Step 2.3 — Bounded harness web supplement.** **First inspect `harvest` results and tier counts**; only run
+     0–2 targeted harness web searches (e.g., `search_web` / WebSearch) for genuine blind spots such as freshly
      accepted CCF-A programs, OpenReview notices, or system nicknames not yet indexed. Collect arXiv IDs/DOIs.
-   - **Step 2.4 — Resolve, enrich & cross-check DOIs.** Merge web findings back into the session. When incoming IDs
-     are passed, `--enrich` scopes automatically to newly added/updated records (pass `--enrich-all` to enrich the
-     whole session); `--compact` prints summary counts and only `mismatch`/`error` DOI checks:
+   - **Step 2.4 — Resolve, enrich, cross-check DOIs & inspect.** Merge web findings back into the session (or verify
+     and inspect shortlisted IDs in a single call). Passing `--enrich-ids` implies `--enrich`; passing `--verify-ids`
+     implies `--verify-dois`. Trusted official DOIs with non-empty venues are auto-verified unless `--force-verify`
+     is passed; `--compact` prints summary counts and only `mismatch`/`error` DOI checks; `--inspect-out` writes
+     formatted abstracts atomically without extra round-trips:
      ```
-     lit_search.py resolve --session <session_path> --arxiv-ids 2610.11858,2611.26256 --dois 10.1145/... --enrich --verify-dois --compact
+     lit_search.py resolve --session <session_path> --arxiv-ids 2610.11858,2611.26256 --dois 10.1145/... --enrich --verify-dois --compact --inspect-out <tmp.md>
      ```
      Only for papers verified directly on official venue/publisher pages not yet indexed by any API, pass
      `--web-records <json|->` (requires `title`, `authors`, `year`, and `url` or `doi`; stamped
      `% verified_via: web_search`). Never invent references.
-   - **Step 2.5 — Inspect & export.** Triage shortlisted IDs with `--format brief`, fetch full abstracts to a file
-     with `--out` (avoiding stdout truncation), then export verified BibTeX:
+   - **Step 2.5 — Inspect & export.** If not already written via `resolve --inspect-out`, triage shortlisted IDs with
+     `--format brief`, fetch full abstracts to a file with `--out` (avoiding stdout truncation), then export verified
+     BibTeX:
      ```
      lit_search.py inspect --session <session_path> --ids P001,P004 --format brief
      lit_search.py inspect --session <session_path> --ids P001,P004 --format markdown --out <tmp.md>

@@ -20,16 +20,13 @@ from _lit_sources import (
     _fetch_arxiv_page,
     _fetch_openalex_page,
     _in_year_range,
+    _load_fixture,
     _norm_title,
     _normalize_arxiv_id,
     _normalize_doi,
     _resolve_single_doi,
     _split_csv,
 )
-
-
-def _load_fixture(path_arg: str | None) -> dict[str, Any] | None:
-    return json.loads(Path(path_arg).read_text(encoding="utf-8")) if path_arg else None
 
 
 def search(args: argparse.Namespace) -> dict[str, Any]:

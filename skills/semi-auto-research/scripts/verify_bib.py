@@ -135,9 +135,13 @@ def _norm_title(title: str) -> str:
 def _fetch_doi_title(doi: str, timeout: int) -> str | None:
     """Resolve a DOI title via OpenAlex (free single-entity lookup), falling back to CrossRef."""
     api_key, _ = resolve_openalex_api_key()
-    oa_url = f"https://api.openalex.org/works/https://doi.org/{urllib.parse.quote(doi, safe='/')}"
+    q_params: dict[str, str] = {"select": "display_name,title"}
     if api_key:
-        oa_url += f"?api_key={urllib.parse.quote(api_key, safe='')}"
+        q_params["api_key"] = api_key
+    oa_url = (
+        f"https://api.openalex.org/works/https://doi.org/{urllib.parse.quote(doi, safe='/')}"
+        f"?{urllib.parse.urlencode(q_params, safe=',')}"
+    )
     try:
         oa = json.loads(http_get(oa_url, timeout))
         title = oa.get("display_name") or oa.get("title")

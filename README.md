@@ -16,13 +16,15 @@ software engineering. The skill lives in [`skills/semi-auto-research/`](skills/s
 - **Traceable papers**: citations come from a script-first `lit_search.py` subcommand pipeline (`check`, `setup`,
   `harvest`, `list`, `resolve`, `inspect`, `export-bib`; documented in
   [`references/lit-search.md`](skills/semi-auto-research/references/lit-search.md)) across parallel arXiv + OpenAlex
-  with automatic single-batch arXiv `id_list` comment/date enrichment, configurable core sorts and dropped-query
-  reporting, batch DOI lookup with CrossRef Polite Pool fallback/enrichment, and bounded harness web search—gated by
-  mandatory local setup of both a free OpenAlex API key (`OPENALEX_API_KEY`) and a real contact email
-  (`SEMI_AUTO_RESEARCH_CONTACT_EMAIL`) via `lit_search.py setup --check`, with built-in CCF-A/top-AI venue tagging
-  (`assets/venues.json` + DOI inference), repository/artifact filtering, multi-keyword and host/preprint `list`
-  filters, compact TSV views, scoped `resolve --enrich` with `--compact` summaries, `inspect --format brief` and
-  `--out`, temp-directory sessions, and DOI-title mismatch detection. All citations need provenance and a locator
+  (with `select=` projection, decoupled `max_arxiv_queries`/`max_openalex_queries`, and concurrent bi-directional
+  auto-enrichment), configurable core sorts and dropped-query reporting, batch DOI lookup with CrossRef Polite Pool
+  fallback/enrichment, and targeted harness web search—gated by mandatory local setup of both a free OpenAlex API key
+  (`OPENALEX_API_KEY`) and a real contact email (`SEMI_AUTO_RESEARCH_CONTACT_EMAIL`) via `lit_search.py setup --check`,
+  with built-in CCF-A/top-AI venue tagging (`assets/venues.json` + DOI inference + arXiv track refinement),
+  repository/artifact filtering, `--title-only`/`--keyword-fields`/`--exclude-keyword`/host/preprint `list` filters,
+  compact TSV views with `extra_ccf_a_beyond_top`, implicit `--enrich-ids`/`--verify-ids` and smart `official_trusted`
+  DOI verification (`--force-verify`), `--compact` summaries, `resolve --inspect-out`, `--out` on `harvest`/`list`/`inspect`,
+  temp-directory sessions, and DOI-title mismatch detection. All citations need provenance and a locator
   (re-verified online concurrently via OpenAlex/CrossRef/arXiv), and paper numbers come from registered runs through
   generated LaTeX macros.
 

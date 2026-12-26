@@ -28,18 +28,24 @@ or web search) and ask the user to:
 
 ## Fast Recommended Workflow
 
-1. **Gate check**: `lit_search.py check`.
+1. **Gate check**: `lit_search.py check` (compact output with `ready_for_harvest` and remaining OpenAlex budget).
 2. **Harvest**: pipe a Plan JSON via stdin (`--plan -`) with `--format tsv` (on Windows PowerShell use single-quoted
-   here-strings `@' ... '@ | python ...`). `harvest` runs arXiv and OpenAlex in parallel, filters repository
-   artifacts, runs one batched arXiv `id_list` call to recover acceptance comments and exact dates for OpenAlex-only
-   hits, tags venues, saves `session.json`, and prints compact TSV (`id`, `date`, `tier`, `venue`, `cites`, `score`,
-   `eprint`, `doi`, `title`, `warnings`).
-3. **Slice & supplement**: use `list --session <S> --tier ... --keyword-any ... --exclude-non-arxiv-preprints --format tsv`
-   to slice the session without dumping all rows. Run only 2–4 targeted harness web searches for blind spots (freshly
-   accepted CCF-A programs, OpenReview notices, or branded system names).
+   here-strings `@' ... '@ | python ...`). `harvest` runs arXiv (default cap 3, single-year `relevance` sort) and
+   OpenAlex (default cap 6, `select=` field projection, up to 2 concurrent requests) in parallel, filters repository
+   artifacts, runs concurrent bi-directional auto-enrichment (batched arXiv `id_list` for OpenAlex-only hits +
+   batched OpenAlex DOI lookup for arXiv-only hits), tags venues (including arXiv `comment` track refinement),
+   saves `session.json`, and prints compact TSV (`id`, `date`, `tier`, `venue`, `cites`, `score`, `eprint`, `doi`,
+   `title`, `warnings`; plus `extra_ccf_a_beyond_top` in the header when CCF-A rows fall beyond `--top 50`).
+3. **Slice & targeted supplement**: use `list --session <S> --tier ... --title-only --keyword-any ... --exclude-keyword ... --exclude-non-arxiv-preprints --format tsv`
+   (or `--out <file>`) to slice without truncating stdout. **Inspect `harvest` results and tier counts first**;
+   only run 0–2 targeted harness web searches if genuine blind spots remain (e.g., freshly accepted CCF-A programs
+   or OpenReview notices not yet indexed). Avoid firing broad web searches while `harvest` is running.
 4. **Resolve, inspect, export**:
-   - `resolve --session <S> --arxiv-ids ... --dois ... --enrich --verify-dois --compact`
-   - `inspect --session <S> --ids P001,P004,... --format brief` for fast 3-line triage.
+   - `resolve --session <S> --arxiv-ids ... --dois ... --enrich --verify-dois --compact --inspect-out <tmp.md>`
+     (`--enrich-ids` implies `--enrich`; `--verify-ids` implies `--verify-dois`; trusted official DOIs with
+     non-empty venues and no conflicts are auto-verified unless `--force-verify` is set).
+   - `inspect --session <S> --ids P001,P004,... --format brief` for fast 3-line triage (or pass `--inspect-format brief`
+     directly to `resolve --inspect-out`).
    - `inspect --session <S> --ids P001,P004,... --format markdown --out <tmp.md>` (or `--max-abstract-chars 500`)
      for full abstracts without truncating stdout.
    - `export-bib --session <S> --ids P001,P004,... --out-bib <path/to/literature.bib> --append --verify-dois`
@@ -66,7 +72,10 @@ or web search) and ask the user to:
   "openalex_core_sorts": ["citations", "date"],
   "auto_enrich_arxiv": true,
   "auto_enrich_arxiv_limit": 80,
-  "max_queries_per_source": 5,
+  "auto_enrich_openalex": true,
+  "auto_enrich_openalex_limit": 80,
+  "max_arxiv_queries": 3,
+  "max_openalex_queries": 6,
   "per_query_limit": 30
 }
 ```
@@ -78,17 +87,19 @@ Key limits and latency trade-offs:
   as plain keyword phrases. **Recall tip**: alongside exact phrase facets, include at least **1 broad non-phrase
   `extra_query`** (e.g., `agent AND skill AND (evolution OR repair OR localization)`) to catch works using variant
   terminology such as `SkillBank` or `skill-augmented`.
-- `max_queries_per_source`: defaults to **`4`**. If compiled queries exceed this cap, core queries are kept plus at
-  most 1 extra query; dropped extras are reported in `stats.dropped_queries` (and in the TSV header).
-- `arxiv_core_sorts`: defaults to `["date", "relevance"]`. Each arXiv query adds ~3–9s because of the polite 3.1s
-  rate-limit pause; set `["relevance"]` when `year_from == year_to` and `per_query_limit >= 40` to roughly halve
-  arXiv wait time.
-- `openalex_core_sorts`: defaults to `["citations", "date"]` (also accepts `"relevance"`). Note that OpenAlex
-  throttles queries with more than 5 boolean operators to 2 req/s.
-- `auto_enrich_arxiv`: defaults to `true` when both `arxiv` and `openalex` are enabled; performs a single batched
-  arXiv `id_list` call (up to `auto_enrich_arxiv_limit`, default `80`, also detecting arXiv IDs from
-  `10.48550/arxiv.<id>` DOIs) prioritized toward OpenAlex-only preprints, placeholder dates (`YYYY-01-01`), and
-  high-citation papers. Disable with `"auto_enrich_arxiv": false` or `--no-auto-enrich-arxiv`.
+- `max_arxiv_queries` / `max_openalex_queries`: decoupled defaults are **`3`** for arXiv (serial, 3.1s polite pause)
+  and **`6`** for OpenAlex (concurrent, `select=` projection). `max_queries_per_source` still works as a shared
+  fallback override if explicitly provided. Dropped extras are reported in `stats.dropped_queries` (and in the TSV
+  header). Core queries are kept first, then `extra_queries` fill all remaining slots.
+- `arxiv_core_sorts`: defaults to `["relevance"]` when `year_from == year_to`, else `["date", "relevance"]`. Each
+  extra arXiv query adds ~3–9s because of the polite 3.1s rate-limit pause.
+- `openalex_core_sorts`: defaults to `["citations", "date"]` (also accepts `"relevance"`). All OpenAlex requests use
+  `select=` field projection to cut payload size by ~75–85%. Note that OpenAlex throttles queries with more than 5
+  boolean operators to 2 req/s.
+- `auto_enrich_arxiv` / `auto_enrich_openalex`: both default to `true` when both `arxiv` and `openalex` are enabled.
+  `harvest` executes them **concurrently** in one phase (batched arXiv `id_list` up to `auto_enrich_arxiv_limit`,
+  default `80`, for OpenAlex-only hits + batched OpenAlex DOI lookup up to `auto_enrich_openalex_limit`, default `80`,
+  for arXiv-only hits). Disable individually with `--no-auto-enrich-arxiv` / `--no-auto-enrich-openalex`.
 - `sources`: defaults to `["arxiv", "openalex"]`. `exclude_artifacts`: defaults to `true` (drops Zenodo/Figshare
   replication packages, datasets, software artifacts, and anonymous-only repo records).
 - `per_query_limit`: defaults to `25`.
@@ -116,26 +127,33 @@ is already shown; `arXiv preprint` is shortened to `arXiv`.
 
 | Subcommand | Key Flags |
 | :--- | :--- |
-| `check` | `[--openalex-api-key K] [--contact-email E] [--timeout S]` (read-only gate check) |
+| `check` | `[--openalex-api-key K] [--contact-email E] [--timeout S]` (read-only compact gate check) |
 | `setup` | `[--openalex-key K] [--contact-email E] [--check]` (writes outside repo) |
-| `harvest` | `--plan <file\|@path\|-> [--session S] [--top 60] [--format json\|tsv] [--no-auto-enrich-arxiv] [--timeout 20]` |
-| `list` | `--session S [--tier ccf_a,top_ai] [--status accepted_main,preprint] [--min-score F] [--year-from Y] [--year-to Y] [--venue-year-from Y] [--venue-year-to Y] [--keyword SUBSTR] [--keyword-any A,B,C] [--has-eprint] [--exclude-hosts zenodo,chemrxiv] [--exclude-non-arxiv-preprints] [--include-artifacts] [--sort-by score\|date\|citations] [--offset 0] [--limit 60] [--format json\|tsv]` |
-| `resolve` | `[--session S] [--arxiv-ids ID1,ID2] [--dois D1,D2] [--web-records <json\|@path\|->] [--enrich] [--enrich-all] [--enrich-ids P001,...] [--verify-dois] [--verify-ids P001,...] [--compact]` |
+| `harvest` | `--plan <file\|@path\|-> [--session S] [--top 50] [--format json\|tsv] [--out <file>] [--no-auto-enrich-arxiv] [--no-auto-enrich-openalex] [--timeout 20]` |
+| `list` | `--session S [--tier ccf_a,top_ai] [--status accepted_main,preprint] [--min-score F] [--year-from Y] [--year-to Y] [--venue-year-from Y] [--venue-year-to Y] [--keyword SUBSTR] [--keyword-any A,B,C] [--keyword-fields title,abstract,comment,venue] [--title-only] [--exclude-keyword X,Y] [--has-eprint] [--exclude-hosts zenodo,chemrxiv] [--exclude-non-arxiv-preprints] [--include-artifacts] [--sort-by score\|date\|citations] [--offset 0] [--limit 50] [--format json\|tsv] [--out <file>]` |
+| `resolve` | `[--session S] [--arxiv-ids ID1,ID2] [--dois D1,D2] [--web-records <json\|@path\|->] [--enrich] [--enrich-all] [--enrich-ids P001,...] [--verify-dois] [--verify-ids P001,...] [--force-verify] [--compact] [--inspect-ids P001,...] [--inspect-format json\|markdown\|brief] [--inspect-out <file>] [--max-abstract-chars 0]` |
 | `inspect` | `--session S [--ids P001,...] [--top N] [--fields f1,f2] [--max-abstract-chars 0] [--format json\|markdown\|brief] [--out <file>]` |
-| `export-bib` | `--session S --ids P001,... --out-bib <bib> [--append] [--verify-dois]` |
+| `export-bib` | `--session S --ids P001,... --out-bib <bib> [--append] [--verify-dois] [--force-verify]` |
 
 Key scoping & compactness rules:
-- `resolve --enrich`: when `--arxiv-ids`, `--dois`, or `--web-records` is passed (and `--enrich-ids` is omitted),
-  only newly added/updated records are enriched by default. Pass `--enrich-all` to enrich every single-source
-  record in the session.
+- `resolve --enrich` / `--verify-dois`: passing `--enrich-ids` implies `--enrich`; passing `--verify-ids` or
+  `--force-verify` implies `--verify-dois` (no silent no-ops). When `--arxiv-ids`, `--dois`, or `--web-records` is
+  passed (and `--enrich-ids` is omitted), `--enrich` only targets newly added/updated records. Pass `--enrich-all` to
+  enrich every single-source record in the session.
+- Smart DOI verification: DOIs returned directly by OpenAlex/CrossRef with a non-empty, non-preprint venue and no
+  `doi_conflict` warning are auto-accepted as `official_trusted` without redundant HTTP checks (self-arXiv DOIs on
+  dual-source records are likewise skipped as `arxiv_self_doi`). Non-arXiv publisher DOIs are never overwritten by
+  `10.48550/arxiv.*`. Pass `--force-verify` to force re-checking via HTTP.
 - `resolve --compact`: always returns `enriched_count` and `doi_checks_summary`, keeps only `mismatch`/`error` rows
   in `doi_checks`, and omits `enriched_ids` if more than 20 IDs were enriched.
+- `resolve --inspect-out <file>`: writes formatted `markdown`/`brief`/`json` details atomically for `--inspect-ids`
+  (falling back to `--verify-ids`, then `--enrich-ids`, then added/updated IDs) and attaches an `inspect` summary.
 - `resolve --web-records`: only for papers verified directly on official venue/publisher pages not yet indexed by
   any API; requires `title`, `authors`, `year`, and `url` or `doi` (stamped `% verified_via: web_search`).
 - `inspect --format brief`: 3-line triage block per paper (authors capped at 3 + `et al.`, abstract capped at 240
   chars unless `--max-abstract-chars` is set).
-- `inspect --out <file>`: writes formatted `json`/`markdown`/`brief` output atomically to `<file>` and prints only a
-  compact JSON confirmation (`ok`, `format`, `count`, `out_path`, `bytes`, `missing_ids`).
+- `--out <file>` (supported on `harvest`, `list`, and `inspect`): writes formatted output atomically to `<file>`
+  and prints only a compact JSON confirmation (`ok`, `format`, counts, `out_path`, `bytes`, `written`).
 - `export-bib`: picks highest-authority provenance (`openalex` > `crossref` > `arxiv` > `web_search`), strips any
   rejected mismatched DOI, and deduplicates keys and titles on `--append`. Follow with
   `verify_bib.py --bib <bib> --require-provenance [--online]`.

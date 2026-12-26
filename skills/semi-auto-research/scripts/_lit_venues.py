@@ -43,6 +43,10 @@ _ACCEPT_CUE_RE = re.compile(
 )
 _UNDER_REVIEW_CUE_RE = re.compile(r"\b(?:under review|submitted to|in submission)\b", re.IGNORECASE)
 _REVIEW_CUE_RE = re.compile(r"\b(?:under review|submitted to|in submission|preprint)\b", re.IGNORECASE)
+_EXTENDED_VERSION_CUE_RE = re.compile(
+    r"\b(?:extended|expanded|preliminary|earlier|previous|journal)\s+version\b",
+    re.IGNORECASE,
+)
 _WORKSHOP_CUE_RE = re.compile(r"\bworkshops?\b", re.IGNORECASE)
 _OTHER_TRACK_CUE_RE = re.compile(
     r"\b(?:findings|nier|demos?|demonstrations?|industry\s+track|companion|vision\s+paper|doctoral|"
@@ -186,6 +190,22 @@ def _classify_venue(rec: dict[str, Any], catalog: list[dict[str, Any]]) -> dict[
             year = doi_match[1] or year
             if doi_match[2] == "accepted_other_track":
                 status = "accepted_other_track"
+        comment = _collapse(rec.get("comment") or "")
+        if status == "accepted_main" and comment:
+            for clause in _split_comment_clauses(comment):
+                if _REVIEW_CUE_RE.search(clause) or _EXTENDED_VERSION_CUE_RE.search(clause):
+                    continue
+                clause_venue = _match_venue_in_text(clause, catalog)
+                same_venue = (
+                    matched is not None
+                    and clause_venue is not None
+                    and clause_venue["canonical"] == matched["canonical"]
+                )
+                if same_venue or (clause_venue is None and _ACCEPT_CUE_RE.search(clause)):
+                    c_status = _classify_track(clause, is_comment=True)
+                    if c_status in ("accepted_workshop", "accepted_other_track"):
+                        status = c_status
+                        break
         rec["canonical_venue"] = f"{matched['canonical']} {year}".strip() if matched else raw_venue
         rec["venue_tier"] = matched["tier"] if matched else "other_peer_reviewed"
         rec["venue_status"] = status

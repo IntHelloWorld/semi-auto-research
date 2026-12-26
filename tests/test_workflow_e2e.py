@@ -1131,7 +1131,7 @@ class TestCore(Base):
             }
             compiled = _lit_corpus._compile_plan_queries(v2_plan)
             self.assertEqual([s["tag"] for s in compiled["arxiv"]], ["relevance", "venue_comment", "extra"])
-            self.assertEqual([s["tag"] for s in compiled["openalex"]], ["citations", "extra"])
+            self.assertEqual([s["tag"] for s in compiled["openalex"]], ["citations", "extra", "extra"])
             uncapped = _lit_corpus._count_uncapped_plan_queries(v2_plan)
             self.assertEqual(uncapped["arxiv"], 5)
             self.assertEqual(uncapped["openalex"], 4)
@@ -1273,7 +1273,7 @@ class TestCore(Base):
             self.ok("lit_search.py", "setup", "--openalex-key", "oa_v2_secret_1234",
                     "--contact-email", "researcher@university.edu", "--check", "--offline-fixture", fixture)
 
-            # 3. harvest auto-enriches OpenAlex-only arXiv records (via DOI fallback) and prints compact TSV
+            # 3. harvest auto-enriches both OpenAlex-only and arXiv-only hits concurrently and prints compact TSV
             proc = subprocess.run(
                 [sys.executable, str(SCRIPTS / "lit_search.py"), "harvest", "--plan", "-", "--format", "tsv",
                  "--offline-fixture", fixture],
@@ -1281,6 +1281,7 @@ class TestCore(Base):
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("auto_enriched_arxiv: 1", proc.stdout)
+            self.assertIn("auto_enriched_oa: 1", proc.stdout)
             self.assertIn("dropped_queries:", proc.stdout)
             self.assertIn("ccf_a:main", proc.stdout)
             self.assertIn("AAAI 2027", proc.stdout)
@@ -1289,21 +1290,26 @@ class TestCore(Base):
             self.assertNotIn("10.48550/arxiv.2606.13317", proc.stdout)
             self.assertNotIn("arXiv preprint", proc.stdout)
             self.assertNotIn("(CERN European Organization", proc.stdout)
-            sess_path = Path(proc.stdout.splitlines()[0].split(": ", 1)[1].strip())
+            sess_auto = Path(proc.stdout.splitlines()[0].split(": ", 1)[1].strip())
             self.assertEqual(
                 proc.stdout.splitlines()[3],
                 "id\tdate\ttier\tvenue\tcites\tscore\teprint\tdoi\ttitle\twarnings",
             )
+            auto_data = json.loads(sess_auto.read_text(encoding="utf-8"))
+            auto_by_title = {r["title"]: r for r in auto_data["records"]}
+            self.assertEqual(auto_by_title["Fault Localization for Skills"]["cited_by_count"], 99)
 
-            # --no-auto-enrich-arxiv disables automatic enrichment during harvest
+            # --no-auto-enrich-arxiv --no-auto-enrich-openalex disables automatic enrichment during harvest
             proc_no = subprocess.run(
                 [sys.executable, str(SCRIPTS / "lit_search.py"), "harvest", "--plan", "-", "--format", "tsv",
-                 "--no-auto-enrich-arxiv", "--offline-fixture", fixture],
+                 "--no-auto-enrich-arxiv", "--no-auto-enrich-openalex", "--offline-fixture", fixture],
                 input=json.dumps(v2_plan), capture_output=True, text=True, encoding="utf-8", check=False,
             )
             self.assertEqual(proc_no.returncode, 0, proc_no.stdout + proc_no.stderr)
             self.assertIn("auto_enriched_arxiv: 0", proc_no.stdout)
+            self.assertIn("auto_enriched_oa: 0", proc_no.stdout)
             self.assertNotIn("AAAI 2027", proc_no.stdout)
+            sess_path = Path(proc_no.stdout.splitlines()[0].split(": ", 1)[1].strip())
 
             # 4. list filters: --keyword-any, --has-eprint, --exclude-hosts, --exclude-non-arxiv-preprints
             rc_ka, _, out_ka = run("lit_search.py", "list", "--session", sess_path,
@@ -1386,6 +1392,320 @@ class TestCore(Base):
             written_md = md_file.read_text(encoding="utf-8")
             self.assertIn("Fault Localization for Skills", written_md)
             self.assertIn("SkillRL Recursive Evolution", written_md)
+        finally:
+            if old_cfg is None:
+                os.environ.pop(_common.USER_CONFIG_ENV, None)
+            else:
+                os.environ[_common.USER_CONFIG_ENV] = old_cfg
+            if old_key is not None:
+                os.environ[_common.OPENALEX_API_KEY_ENV] = old_key
+            if old_email is not None:
+                os.environ[_common.CONTACT_EMAIL_ENV] = old_email
+            if old_mailto is not None:
+                os.environ[_common.CROSSREF_MAILTO_ENV] = old_mailto
+            if old_sdir is None:
+                os.environ.pop(lit_search._SESSION_DIR_ENV, None)
+            else:
+                os.environ[lit_search._SESSION_DIR_ENV] = old_sdir
+
+    def test_lit_search_v3_optimizations_and_bugfixes(self) -> None:
+        cfg_file = self.tmp / "v3_config.json"
+        session_dir = self.tmp / "v3_sessions"
+        old_cfg = os.environ.get(_common.USER_CONFIG_ENV)
+        old_key = os.environ.pop(_common.OPENALEX_API_KEY_ENV, None)
+        old_email = os.environ.pop(_common.CONTACT_EMAIL_ENV, None)
+        old_mailto = os.environ.pop(_common.CROSSREF_MAILTO_ENV, None)
+        old_sdir = os.environ.get(lit_search._SESSION_DIR_ENV)
+        os.environ[_common.USER_CONFIG_ENV] = str(cfg_file)
+        os.environ[lit_search._SESSION_DIR_ENV] = str(session_dir)
+        try:
+            # 1. OpenAlex select= projection in both lit_search and verify_bib
+            oa_url = lit_search._build_openalex_url(
+                "agent skill", "title_and_abstract", 2026, 2026, None, "citations", 1, 10, "k"
+            )
+            self.assertIn("select=id,doi,ids,title", oa_url)
+            self.assertIn("abstract_inverted_index", oa_url)
+            seen_urls: list[str] = []
+            orig_http = verify_bib.http_get
+            try:
+                def fake_get(url: str, timeout: int, accept: str = "application/json", headers: dict | None = None) -> str:
+                    seen_urls.append(url)
+                    return json.dumps({"display_name": "Slim Title"})
+                verify_bib.http_get = fake_get
+                self.assertEqual(verify_bib._fetch_doi_title("10.1145/slim", 5), "Slim Title")
+                self.assertIn("select=display_name,title", seen_urls[0])
+            finally:
+                verify_bib.http_get = orig_http
+
+            # 2. Compact check and setup --check JSON output (no duplicate nested blobs)
+            fixture = self.tmp / "v3_fixture.json"
+            write(fixture, json.dumps({
+                "rate_limit": {
+                    "api_key": "masked",
+                    "rate_limit": {
+                        "daily_budget_usd": 1,
+                        "daily_used_usd": 0.02,
+                        "daily_remaining_usd": 0.98,
+                        "credits_limit": 10000,
+                        "credits_used": 200,
+                        "credits_remaining": 9800,
+                        "resets_at": "2026-12-27T00:00:00Z",
+                        "endpoint_costs_usd": {"search": 0.001},
+                    },
+                },
+                "arxiv": [
+                    '<?xml version="1.0"?>'
+                    '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">'
+                    "<entry>"
+                    "<id>http://arxiv.org/abs/2610.11858v1</id>"
+                    "<published>2026-10-08T00:00:00Z</published>"
+                    "<title>SkillMorph Fault Localization</title>"
+                    "<summary>Repair defects via trajectories.</summary>"
+                    "<arxiv:doi>10.1145/3797113</arxiv:doi>"
+                    "<author><name>Yu Ge</name></author>"
+                    "</entry>"
+                    "<entry>"
+                    "<id>http://arxiv.org/abs/2604.08618v1</id>"
+                    "<published>2026-04-09T00:00:00Z</published>"
+                    "<title>SkillForge Industry Support</title>"
+                    "<summary>Survey-free domain skill repair.</summary>"
+                    "<arxiv:comment>Accepted at ACM SIGIR 2026 Industry Track.</arxiv:comment>"
+                    "<author><name>Xingyan Liu</name></author>"
+                    "</entry>"
+                    "<entry>"
+                    "<id>http://arxiv.org/abs/2606.00001v1</id>"
+                    "<published>2026-06-01T00:00:00Z</published>"
+                    "<title>Agent Skill Survey</title>"
+                    "<summary>Fault localization mentioned only in survey abstract.</summary>"
+                    "<author><name>Sam Survey</name></author>"
+                    "</entry>"
+                    "</feed>"
+                ],
+                "openalex": [{"results": [
+                    {
+                        "id": "https://openalex.org/W_SM",
+                        "display_name": "SkillMorph Fault Localization",
+                        "publication_year": 2026,
+                        "publication_date": "2026-10-08",
+                        "doi": "https://doi.org/10.48550/arxiv.2610.11858",
+                        "type": "preprint",
+                        "cited_by_count": 3,
+                        "primary_location": {"source": {"display_name": "arXiv", "type": "repository"}},
+                        "authorships": [{"author": {"display_name": "Yu Ge"}}],
+                    },
+                    {
+                        "id": "https://openalex.org/W_SF",
+                        "display_name": "SkillForge Industry Support",
+                        "publication_year": 2026,
+                        "publication_date": "2026-04-09",
+                        "doi": "https://doi.org/10.1145/3805712.3808466",
+                        "type": "proceedings-article",
+                        "cited_by_count": 73,
+                        "primary_location": {"source": {"display_name": "SIGIR", "type": "conference"}},
+                        "authorships": [{"author": {"display_name": "Xingyan Liu"}}],
+                    },
+                    {
+                        "id": "https://openalex.org/W_EMPTY",
+                        "display_name": "Empty Venue Skill Paper",
+                        "publication_year": 2026,
+                        "publication_date": "2026-05-01",
+                        "doi": "https://doi.org/10.52202/empty-venue",
+                        "type": "conference-paper",
+                        "cited_by_count": 4,
+                        "primary_location": {"source": None},
+                        "authorships": [{"author": {"display_name": "Eve Empty"}}],
+                    },
+                ]}],
+                "dois": {
+                    "10.1145/3797113": {
+                        "id": "https://openalex.org/W_FAMAS",
+                        "display_name": "Completely Different Multi-Agent Paper",
+                        "publication_year": 2026,
+                        "publication_date": "2026-06-30",
+                        "doi": "https://doi.org/10.1145/3797113",
+                        "type": "article",
+                        "authorships": [{"author": {"display_name": "Other Author"}}],
+                    },
+                    "10.52202/empty-venue": {
+                        "id": "https://openalex.org/W_EMPTY",
+                        "display_name": "Empty Venue Skill Paper",
+                        "publication_year": 2026,
+                        "publication_date": "2026-05-01",
+                        "doi": "https://doi.org/10.52202/empty-venue",
+                        "type": "conference-paper",
+                        "primary_location": {"source": None},
+                        "authorships": [{"author": {"display_name": "Eve Empty"}}],
+                    },
+                },
+                "crossref_dois": {
+                    "10.52202/empty-venue": {
+                        "message": {
+                            "DOI": "10.52202/empty-venue",
+                            "title": ["Empty Venue Skill Paper"],
+                            "author": [{"given": "Eve", "family": "Empty"}],
+                            "published-print": {"date-parts": [[2026, 10]]},
+                            "container-title": ["Third Annual Conference on Language Modeling (COLM 2026)"],
+                            "type": "proceedings-article",
+                        }
+                    }
+                },
+            }))
+
+            s_res = self.ok("lit_search.py", "setup", "--openalex-key", "oa_v3_secret_1234",
+                            "--contact-email", "researcher@university.edu", "--check", "--offline-fixture", fixture)
+            self.assertNotIn("check_result", s_res)
+            self.assertEqual(s_res["rate_limit"]["daily_remaining_usd"], 0.98)
+            self.assertNotIn("endpoint_costs_usd", s_res["rate_limit"])
+
+            chk = self.ok("lit_search.py", "check", "--offline-fixture", fixture)
+            self.assertNotIn("openalex", chk)
+            self.assertEqual(chk["rate_limit"]["credits_remaining"], 9800)
+
+            # 3. _classify_venue refines track from arXiv comment without downgrading journal extensions
+            catalog = lit_search._load_venue_catalog()
+            ind = lit_search._classify_venue(
+                lit_search._rec("openalex", "W1", "inproceedings", "SkillForge", ["A B"], "2026",
+                                "SIGIR", comment="Accepted at ACM SIGIR 2026 Industry Track."),
+                catalog,
+            )
+            self.assertEqual((ind["venue_tier"], ind["venue_status"]), ("ccf_a", "accepted_other_track"))
+            jext = lit_search._classify_venue(
+                lit_search._rec("openalex", "W2", "article", "Robust Repair", ["A B"], "2026",
+                                "IEEE TSE", comment="Extended version of our ICSE 2025 workshop paper."),
+                catalog,
+            )
+            self.assertEqual((jext["venue_tier"], jext["venue_status"]), ("ccf_a", "accepted_main"))
+
+            # 4. _merge_two DOI priority: self-arXiv never overwrites publisher DOI, self upgrades cleanly
+            pub_first = _lit_corpus._init_merged(
+                lit_search._rec("arxiv", "2610.11858", "misc", "SkillMorph", ["Yu Ge"], "2026",
+                                "arXiv preprint", eprint="2610.11858", doi="10.1145/3797113")
+            )
+            _lit_corpus._merge_two(
+                pub_first,
+                lit_search._rec("openalex", "W_SM", "misc", "SkillMorph", ["Yu Ge"], "2026",
+                                "arXiv", eprint="2610.11858", doi="10.48550/arxiv.2610.11858"),
+            )
+            self.assertEqual(pub_first["doi"], "10.1145/3797113")
+            self.assertEqual(pub_first["warnings"], [])
+
+            self_first = _lit_corpus._init_merged(
+                lit_search._rec("arxiv", "2604.08618", "misc", "SkillForge", ["Xingyan Liu"], "2026",
+                                "arXiv preprint", eprint="2604.08618", doi="10.48550/arxiv.2604.08618")
+            )
+            _lit_corpus._merge_two(
+                self_first,
+                lit_search._rec("openalex", "W_SF", "inproceedings", "SkillForge", ["Xingyan Liu"], "2026",
+                                "SIGIR", eprint="2604.08618", doi="10.1145/3805712.3808466"),
+            )
+            self.assertEqual(self_first["doi"], "10.1145/3805712.3808466")
+            self.assertEqual(self_first["doi_source"], "openalex")
+            self.assertEqual(self_first["warnings"], [])
+
+            # 5. Decoupled caps & automatic single-year arxiv_core_sorts default
+            v3_plan = {
+                "topic": "v3-plan",
+                "facets": {"target": ["agent skill"], "actions": ["repair"]},
+                "extra_queries": ["q1", "q2", "q3", "q4"],
+                "year_from": 2026,
+                "year_to": 2026,
+                "per_query_limit": 10,
+            }
+            compiled = _lit_corpus._compile_plan_queries(v3_plan)
+            self.assertEqual([s["tag"] for s in compiled["arxiv"]], ["relevance", "venue_comment", "extra"])
+            self.assertEqual([s["tag"] for s in compiled["openalex"]], ["citations", "recent", "extra", "extra", "extra", "extra"])
+
+            # 6. harvest --top 1 emits extra_ccf_a_beyond_top when CCF-A rows fall outside top
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS / "lit_search.py"), "harvest", "--plan", "-",
+                 "--format", "tsv", "--top", "1", "--offline-fixture", fixture],
+                input=json.dumps(v3_plan), capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("extra_ccf_a_beyond_top:", proc.stdout)
+            sess_path = Path(proc.stdout.splitlines()[0].split(": ", 1)[1].strip())
+
+            # harvest --out writes atomically and prints compact confirmation
+            h_out_file = self.tmp / "harvest.tsv"
+            proc_out = subprocess.run(
+                [sys.executable, str(SCRIPTS / "lit_search.py"), "harvest", "--plan", "-",
+                 "--format", "tsv", "--top", "2", "--out", str(h_out_file), "--offline-fixture", fixture],
+                input=json.dumps(v3_plan), capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_out.returncode, 0, proc_out.stdout + proc_out.stderr)
+            h_meta = json.loads(proc_out.stdout)
+            self.assertTrue(h_meta["written"])
+            self.assertIn("SkillForge Industry Support", h_out_file.read_text(encoding="utf-8"))
+
+            sess_data = json.loads(sess_path.read_text(encoding="utf-8"))
+            by_title = {r["title"]: r for r in sess_data["records"]}
+            self.assertEqual(by_title["SkillForge Industry Support"]["venue_status"], "accepted_other_track")
+            self.assertEqual(by_title["SkillMorph Fault Localization"]["doi"], "10.1145/3797113")
+
+            # 7. list --title-only, --exclude-keyword, and --out
+            rc_to, _, out_to = run("lit_search.py", "list", "--session", sess_path,
+                                   "--title-only", "--keyword-any", "fault localization", "--format", "tsv")
+            self.assertEqual(rc_to, 0, out_to)
+            self.assertIn("SkillMorph Fault Localization", out_to)
+            self.assertNotIn("Agent Skill Survey", out_to)
+
+            list_file = self.tmp / "filtered.tsv"
+            list_meta = self.ok("lit_search.py", "list", "--session", sess_path,
+                                "--exclude-keyword", "survey", "--format", "tsv", "--out", list_file)
+            self.assertTrue(list_meta["written"])
+            self.assertNotIn("Agent Skill Survey", list_file.read_text(encoding="utf-8"))
+
+            # 8. resolve implicit --verify-ids (no --verify-dois), official_trusted skip, empty-venue CrossRef enrich,
+            #    and --inspect-out in one shot
+            sf_id = by_title["SkillForge Industry Support"]["local_id"]
+            sm_id = by_title["SkillMorph Fault Localization"]["local_id"]
+            em_id = by_title["Empty Venue Skill Paper"]["local_id"]
+            ins_out = self.tmp / "resolved_brief.md"
+            res = self.ok(
+                "lit_search.py", "resolve", "--session", sess_path,
+                "--verify-ids", f"{sf_id},{sm_id},{em_id}",
+                "--inspect-out", ins_out, "--inspect-format", "brief",
+                "--offline-fixture", fixture,
+            )
+            by_id = {c["local_id"]: c for c in res["doi_checks"]}
+            self.assertEqual(by_id[sf_id]["source"], "official_trusted")
+            self.assertEqual(by_id[sm_id]["status"], "mismatch")
+            self.assertEqual(by_id[em_id]["status"], "verified")
+            self.assertTrue(res["inspect"]["written"])
+            self.assertEqual(res["inspect"]["count"], 3)
+            self.assertIn("SkillForge Industry Support", ins_out.read_text(encoding="utf-8"))
+
+            sess_after = json.loads(sess_path.read_text(encoding="utf-8"))
+            by_title_after = {r["title"]: r for r in sess_after["records"]}
+            self.assertEqual(by_title_after["Empty Venue Skill Paper"]["canonical_venue"], "COLM 2026")
+            self.assertEqual(by_title_after["SkillMorph Fault Localization"]["doi"], "")
+
+            # 9. _fetch_json_with_429 retries once on per-second OpenAlex 429 without Retry-After header
+            import io
+            import urllib.error
+            import _lit_sources
+            orig_ls_http = _lit_sources.http_get
+            orig_ls_sleep = _lit_sources.time.sleep
+            calls_429: list[str] = []
+            sleeps: list[float] = []
+            try:
+                def fake_429_then_ok(url: str, timeout: int, accept: str = "application/json", headers: dict | None = None) -> str:
+                    calls_429.append(url)
+                    if len(calls_429) == 1:
+                        raise urllib.error.HTTPError(
+                            url, 429, "Too Many Requests", {},
+                            io.BytesIO(b'{"message": "Please wait 1s and retry, limited to 2 a second"}'),
+                        )
+                    return json.dumps({"results": []})
+                _lit_sources.http_get = fake_429_then_ok
+                _lit_sources.time.sleep = lambda s: sleeps.append(s)
+                ret = _lit_sources._fetch_json_with_429("https://api.openalex.org/works", 5, source_name="OpenAlex")
+                self.assertEqual(ret, {"results": []})
+                self.assertEqual(len(calls_429), 2)
+                self.assertEqual(sleeps, [1.1])
+            finally:
+                _lit_sources.http_get = orig_ls_http
+                _lit_sources.time.sleep = orig_ls_sleep
         finally:
             if old_cfg is None:
                 os.environ.pop(_common.USER_CONFIG_ENV, None)

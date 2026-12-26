@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import json
 import re
@@ -35,9 +36,13 @@ _ORG_AUTHOR_RE = re.compile(
     r"international\s+conference|workshop\s+on|transactions\s+on)\b",
     re.IGNORECASE,
 )
-_OPENALEX_DOI_BATCH_SIZE = 40
+_OPENALEX_DOI_BATCH_SIZE = 50
 _ARXIV_ID_BATCH_SIZE = 80
 _CROSSREF_VENUE_TITLE_THRESHOLD = 0.85
+_OPENALEX_SELECT_FIELDS = (
+    "id,doi,ids,title,display_name,publication_year,publication_date,type,"
+    "cited_by_count,primary_location,locations,authorships,abstract_inverted_index"
+)
 
 
 class _RateLimitError(ValueError):
@@ -97,6 +102,29 @@ def _load_json_arg(spec: str) -> Any:
     if spec == "-":
         return json.loads(sys.stdin.read())
     return load_json(Path(spec[1:] if spec.startswith("@") else spec).expanduser())
+
+
+def _load_fixture(path_arg: str | None) -> dict[str, Any] | None:
+    return json.loads(Path(path_arg).read_text(encoding="utf-8")) if path_arg else None
+
+
+def _contact_headers(contact_email: str | None = None) -> tuple[str | None, dict[str, str] | None]:
+    effective_email, _ = resolve_contact_email(contact_email)
+    headers = {"User-Agent": f"SemiAutoResearch/1.0 (mailto:{effective_email})"} if contact_email else None
+    return effective_email, headers
+
+
+def _merge_crossref_venue(oa_rec: dict[str, Any], cr_rec: dict[str, Any]) -> bool:
+    if (
+        not _collapse(oa_rec.get("venue") or "")
+        and _collapse(cr_rec.get("venue") or "")
+        and _title_ratio(cr_rec.get("title") or "", oa_rec.get("title") or "") >= _CROSSREF_VENUE_TITLE_THRESHOLD
+    ):
+        oa_rec["venue"] = cr_rec["venue"]
+        if cr_rec.get("entry_type") in ("inproceedings", "article"):
+            oa_rec["entry_type"] = cr_rec["entry_type"]
+        return True
+    return False
 
 
 def _clean_authors(authors: list[str]) -> list[str]:
@@ -215,7 +243,7 @@ def _build_arxiv_url(query: str, field: str, categories: list[str], sort_by: str
 
 def _build_openalex_url(query: str, field: str, year_from: int | None, year_to: int | None,
                         venue: str | None, sort_by: str, page: int, limit: int, api_key: str | None) -> str:
-    params: dict[str, Any] = {"per-page": limit, "page": page}
+    params: dict[str, Any] = {"per-page": limit, "page": page, "select": _OPENALEX_SELECT_FIELDS}
     filters: list[str] = []
     if field == "default":
         params["search"] = query
@@ -273,6 +301,10 @@ def _fetch_json_with_429(url: str, timeout: int, retry_once: bool = True, source
             except ValueError:
                 retry_after = None
         if exc.code == 429:
+            if retry_after is None:
+                low_detail = detail.lower()
+                if any(tok in low_detail for tok in ("please wait", "a second", "per second")):
+                    retry_after = 1.1
             if retry_once and retry_after is not None and 0 < retry_after <= 3:
                 time.sleep(retry_after)
                 return _fetch_json_with_429(url, timeout, retry_once=False, source_name=source_name, headers=headers)
@@ -421,8 +453,7 @@ def _fetch_openalex_page(query: str, field: str, year_from: int | None, year_to:
 def _fetch_crossref_doi(doi: str, timeout: int, fixture: dict[str, Any] | None,
                         contact_email: str | None = None) -> list[dict[str, Any]]:
     norm_doi = _normalize_doi(doi)
-    effective_email, _ = resolve_contact_email(contact_email)
-    req_headers = {"User-Agent": f"SemiAutoResearch/1.0 (mailto:{effective_email})"} if contact_email else None
+    effective_email, req_headers = _contact_headers(contact_email)
     if fixture is not None:
         cr_map = fixture.get("crossref_dois")
         payload = cr_map.get(norm_doi) if isinstance(cr_map, dict) else None
@@ -448,11 +479,7 @@ def _enrich_openalex_with_crossref(oa_rec: dict[str, Any], norm_doi: str, timeou
         cr_list = _fetch_crossref_doi(norm_doi, timeout, fixture, contact_email=contact_email)
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError):
         return oa_rec
-    cr_rec = cr_list[0]
-    if _collapse(cr_rec.get("venue") or "") and _title_ratio(cr_rec.get("title") or "", oa_rec.get("title") or "") >= _CROSSREF_VENUE_TITLE_THRESHOLD:
-        oa_rec["venue"] = cr_rec["venue"]
-        if cr_rec.get("entry_type") in ("inproceedings", "article"):
-            oa_rec["entry_type"] = cr_rec["entry_type"]
+    _merge_crossref_venue(oa_rec, cr_list[0])
     return oa_rec
 
 
@@ -476,24 +503,34 @@ def _batch_fetch_openalex_by_dois(dois: list[str], key: str | None, timeout: int
                     found[nd.lower()] = parsed[0]
         return found, None
 
-    effective_email, _ = resolve_contact_email(contact_email)
-    req_headers = {"User-Agent": f"SemiAutoResearch/1.0 (mailto:{effective_email})"} if contact_email else None
-    last_err: str | None = None
-    for i in range(0, len(norm_dois), _OPENALEX_DOI_BATCH_SIZE):
-        chunk = norm_dois[i:i + _OPENALEX_DOI_BATCH_SIZE]
+    _, req_headers = _contact_headers(contact_email)
+    chunks = [norm_dois[i:i + _OPENALEX_DOI_BATCH_SIZE] for i in range(0, len(norm_dois), _OPENALEX_DOI_BATCH_SIZE)]
+
+    def _fetch_chunk(chunk: list[str]) -> tuple[list[dict[str, Any]], str | None]:
         flt = "|".join(f"https://doi.org/{d}" for d in chunk)
-        params: dict[str, Any] = {"filter": f"doi:{flt}", "per-page": 50}
+        params: dict[str, Any] = {"filter": f"doi:{flt}", "per-page": 50, "select": _OPENALEX_SELECT_FIELDS}
         if key:
             params["api_key"] = key
         url = f"https://api.openalex.org/works?{urllib.parse.urlencode(params, safe=':,><|/')}"
         try:
             payload = _fetch_json_with_429(url, timeout, source_name="OpenAlex", headers=req_headers)
-            for rec in _parse_openalex(payload):
-                rd = _normalize_doi(rec.get("doi") or "").lower()
-                if rd:
-                    found[rd] = rec
+            return _parse_openalex(payload), None
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
-            last_err = str(exc)
+            return [], str(exc)
+
+    if len(chunks) > 1:
+        with ThreadPoolExecutor(max_workers=min(3, len(chunks))) as pool:
+            chunk_results = list(pool.map(_fetch_chunk, chunks))
+    else:
+        chunk_results = [_fetch_chunk(chunks[0])]
+    last_err: str | None = None
+    for recs, err in chunk_results:
+        if err is not None:
+            last_err = err
+        for rec in recs:
+            rd = _normalize_doi(rec.get("doi") or "").lower()
+            if rd:
+                found[rd] = rec
     return found, last_err
 
 
@@ -501,8 +538,7 @@ def _resolve_single_doi(doi: str, key: str | None, timeout: int, fixture: dict[s
                         contact_email: str | None = None) -> tuple[list[dict[str, Any]], str | None]:
     """Lookup one DOI via OpenAlex (0-credit single entity), enriching empty venues or falling back via CrossRef."""
     norm_doi = _normalize_doi(doi)
-    effective_email, _ = resolve_contact_email(contact_email)
-    req_headers = {"User-Agent": f"SemiAutoResearch/1.0 (mailto:{effective_email})"} if contact_email else None
+    _, req_headers = _contact_headers(contact_email)
     oa_error: str | None = None
     try:
         if fixture is not None:
@@ -514,9 +550,13 @@ def _resolve_single_doi(doi: str, key: str | None, timeout: int, fixture: dict[s
             if not payload:
                 raise ValueError(f"DOI not found in OpenAlex fixture: {norm_doi}")
         else:
-            url = f"https://api.openalex.org/works/https://doi.org/{urllib.parse.quote(norm_doi, safe='/')}"
+            q_params: dict[str, str] = {"select": _OPENALEX_SELECT_FIELDS}
             if key:
-                url += f"?api_key={urllib.parse.quote(key, safe='')}"
+                q_params["api_key"] = key
+            url = (
+                f"https://api.openalex.org/works/https://doi.org/{urllib.parse.quote(norm_doi, safe='/')}"
+                f"?{urllib.parse.urlencode(q_params, safe=',')}"
+            )
             payload = _fetch_json_with_429(url, timeout, source_name="OpenAlex", headers=req_headers)
         parsed = _parse_openalex(payload)
         if parsed:

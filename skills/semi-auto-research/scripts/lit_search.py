@@ -17,12 +17,12 @@ from _common import load_json, now_utc_iso, print_json, resolve_openalex_api_key
 from _lit_corpus import (  # noqa: E402
     _SESSION_DIR_ENV,  # noqa: F401 - re-exported for tests
     _assign_local_ids,
+    _auto_enrich_harvest,
     _bibtex,
     _compact_row,
     _compile_plan_queries,
     _count_uncapped_plan_queries,
     _default_session_path,
-    _enrich_arxiv_only_records,
     _enrich_records,
     _filter_records,
     _format_compact_tsv,
@@ -53,6 +53,7 @@ from _lit_sources import (  # noqa: E402
     _fetch_arxiv_page,
     _fetch_openalex_page,
     _in_year_range,
+    _load_fixture,
     _load_json_arg,
     _norm_title,
     _normalize_arxiv_id,
@@ -69,10 +70,6 @@ _INSPECT_FIELDS = (
     "eprint", "doi", "doi_verified", "rejected_doi", "url", "sources", "comment",
     "categories", "warnings", "summary",
 )
-
-
-def _load_fixture(path_arg: str | None) -> dict[str, Any] | None:
-    return json.loads(Path(path_arg).read_text(encoding="utf-8")) if path_arg else None
 
 
 def _run_arxiv_harvest(specs: list[dict[str, Any]], categories: list[str], limit: int, timeout: int,
@@ -203,19 +200,25 @@ def _cmd_harvest(args: argparse.Namespace) -> dict[str, Any]:
         filtered_artifacts = len(records) - len(kept)
         records = kept
 
-    auto_enriched: list[str] = []
-    auto_enrich_enabled = bool(plan.get("auto_enrich_arxiv", "arxiv" in sources and "openalex" in sources)) and not args.no_auto_enrich_arxiv
-    if auto_enrich_enabled:
+    auto_enriched_arxiv: list[str] = []
+    auto_enriched_oa: list[str] = []
+    both_sources = "arxiv" in sources and "openalex" in sources
+    enrich_arx_on = bool(plan.get("auto_enrich_arxiv", both_sources)) and not args.no_auto_enrich_arxiv
+    enrich_oa_on = bool(plan.get("auto_enrich_openalex", both_sources)) and not args.no_auto_enrich_openalex
+    if enrich_arx_on or enrich_oa_on:
         t_enr = time.monotonic()
-        if fixture is None and arxiv_did_http:
-            wait_s = max(0.0, _ARXIV_PAUSE_SECONDS - (time.monotonic() - arxiv_done_at))
-            if wait_s > 0:
-                time.sleep(wait_s)
-        enr_limit = max(1, int(plan.get("auto_enrich_arxiv_limit") or 80))
-        auto_enriched, enr_err = _enrich_arxiv_only_records(records, args.timeout, fixture, catalog, limit=enr_limit)
-        timings["auto_enrich_arxiv"] = round(time.monotonic() - t_enr, 2)
-        if enr_err:
-            errors["auto_enrich_arxiv"] = enr_err
+        pause_rem = max(0.0, _ARXIV_PAUSE_SECONDS - (time.monotonic() - arxiv_done_at)) if (fixture is None and arxiv_did_http) else 0.0
+        auto_enriched_arxiv, auto_enriched_oa, enr_errs = _auto_enrich_harvest(
+            records, gate["key"], args.timeout, fixture, catalog,
+            enrich_arxiv=enrich_arx_on,
+            arxiv_limit=max(1, int(plan.get("auto_enrich_arxiv_limit") or 80)),
+            enrich_openalex=enrich_oa_on,
+            openalex_limit=max(1, int(plan.get("auto_enrich_openalex_limit") or 80)),
+            arxiv_pause_remaining=pause_rem,
+            contact_email=args.contact_email,
+        )
+        timings["auto_enrich"] = round(time.monotonic() - t_enr, 2)
+        errors.update(enr_errs)
 
     for rec in records:
         _score_record(rec, facets)
@@ -226,7 +229,9 @@ def _cmd_harvest(args: argparse.Namespace) -> dict[str, Any]:
     now = now_utc_iso()
     stats_obj: dict[str, Any] = {
         "per_source_hits": hits, "queries_run": queries_run, "filtered_artifacts": filtered_artifacts,
-        "auto_enriched_arxiv": len(auto_enriched), "errors": errors,
+        "auto_enriched_arxiv": len(auto_enriched_arxiv),
+        "auto_enriched_openalex": len(auto_enriched_oa),
+        "errors": errors,
     }
     if dropped_queries:
         stats_obj["dropped_queries"] = dropped_queries
@@ -244,14 +249,22 @@ def _cmd_harvest(args: argparse.Namespace) -> dict[str, Any]:
         status_counts[rec.get("venue_status", "preprint")] = status_counts.get(rec.get("venue_status", "preprint"), 0) + 1
     timings["total"] = round(time.monotonic() - t0, 2)
 
+    top_n = max(1, int(args.top))
+    extra_ccf_a = [
+        str(r["local_id"]) for r in records[top_n:]
+        if r.get("venue_tier") == "ccf_a" and r.get("local_id")
+    ]
     out_stats: dict[str, Any] = {
         "per_source_hits": hits, "queries_run": queries_run, "venue_tier_counts": tier_counts,
         "venue_status_counts": status_counts, "filtered_artifacts": filtered_artifacts,
-        "auto_enriched_arxiv": len(auto_enriched), "errors": errors,
+        "auto_enriched_arxiv": len(auto_enriched_arxiv),
+        "auto_enriched_openalex": len(auto_enriched_oa),
+        "errors": errors,
     }
     if dropped_queries:
         out_stats["dropped_queries"] = dropped_queries
-    top_n = max(1, int(args.top))
+    if extra_ccf_a:
+        out_stats["extra_ccf_a_beyond_top"] = extra_ccf_a
     return {
         "ok": bool(records) or len(errors) < max(sum(len(v) for v in queries_run.values()), 1),
         "session_path": session_path.as_posix(), "total_candidates": len(records),
@@ -265,11 +278,13 @@ def _cmd_harvest(args: argparse.Namespace) -> dict[str, Any]:
 def _cmd_list(args: argparse.Namespace) -> dict[str, Any]:
     session_path = Path(args.session).expanduser().resolve()
     records = list(load_json(session_path).get("records") or [])
+    kw_fields = "title" if args.title_only else args.keyword_fields
     filtered = _filter_records(
         records, tier=args.tier, status=args.status, min_score=args.min_score,
         year_from=args.year_from, year_to=args.year_to,
         venue_year_from=args.venue_year_from, venue_year_to=args.venue_year_to,
         keyword=args.keyword, keyword_any=args.keyword_any,
+        keyword_fields=kw_fields, exclude_keyword=args.exclude_keyword,
         has_eprint=args.has_eprint, exclude_hosts=args.exclude_hosts,
         exclude_non_arxiv_preprints=args.exclude_non_arxiv_preprints,
         exclude_artifacts=not args.include_artifacts, sort_by=args.sort_by,
@@ -324,7 +339,8 @@ def _cmd_resolve(args: argparse.Namespace) -> dict[str, Any]:
 
     enriched_ids: list[str] = []
     has_incoming = bool(arxiv_ids or dois or args.web_records)
-    if args.enrich or args.enrich_all:
+    do_enrich = bool(args.enrich or args.enrich_all or args.enrich_ids)
+    if do_enrich:
         if args.enrich_ids:
             enrich_targets: set[str] | None = set(_split_csv(args.enrich_ids))
         elif args.enrich_all or not has_incoming:
@@ -337,7 +353,8 @@ def _cmd_resolve(args: argparse.Namespace) -> dict[str, Any]:
         errors.update(enrich_errs)
 
     doi_checks: list[dict[str, Any]] = []
-    if args.verify_dois:
+    do_verify = bool(args.verify_dois or args.verify_ids or args.force_verify)
+    if do_verify:
         targets = set(_split_csv(args.verify_ids)) if args.verify_ids else None
         to_verify = []
         for rec in records:
@@ -347,14 +364,14 @@ def _cmd_resolve(args: argparse.Namespace) -> dict[str, Any]:
             if targets is not None:
                 if lid in targets:
                     to_verify.append(rec)
-            elif rec.get("doi_verified") != "verified" and (
+            elif (args.force_verify or rec.get("doi_verified") != "verified") and (
                 lid in added_ids or lid in updated_ids or "arxiv" in (rec.get("sources") or [])
                 or bool(rec.get("eprint"))
                 or (not str(rec.get("doi")).lower().startswith("10.48550/arxiv.") and not rec.get("venue"))
             ):
                 to_verify.append(rec)
         doi_checks = _verify_records_dois(to_verify, key, args.timeout, fixture, catalog,
-                                          contact_email=args.contact_email)
+                                          contact_email=args.contact_email, force=bool(args.force_verify))
 
     doi_checks_summary: dict[str, int] = {}
     for chk in doi_checks:
@@ -381,30 +398,66 @@ def _cmd_resolve(args: argparse.Namespace) -> dict[str, Any]:
     }
     if not (args.compact and len(enriched_ids) > 20):
         result["enriched_ids"] = enriched_ids
+    if args.inspect_out:
+        inspect_ids_csv = (
+            args.inspect_ids or args.verify_ids or args.enrich_ids
+            or ",".join(dict.fromkeys(added_ids + updated_ids))
+        )
+        out_path = Path(args.inspect_out).expanduser().resolve()
+        if inspect_ids_csv:
+            _, rendered, ins_count, missing = _render_inspect(
+                records, inspect_ids_csv, None, args.inspect_format, None,
+                args.max_abstract_chars, session_path,
+            )
+            text_out = rendered if rendered.endswith("\n") else rendered + "\n"
+            write_text_atomic(out_path, text_out)
+            result["inspect"] = {
+                "format": args.inspect_format,
+                "count": ins_count,
+                "out_path": out_path.as_posix(),
+                "bytes": len(rendered.encode("utf-8")),
+                "missing_ids": missing,
+                "written": True,
+            }
+        else:
+            result["inspect"] = {
+                "format": args.inspect_format, "count": 0, "out_path": out_path.as_posix(),
+                "bytes": 0, "missing_ids": [], "written": False,
+            }
     return result
 
 
-def _cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
-    session_path = Path(args.session).expanduser().resolve()
-    selected, missing = _select_records(load_json(session_path).get("records") or [], args.ids, args.top)
-    fields = tuple(f for f in _split_csv(args.fields) if f in _INSPECT_FIELDS) if args.fields else _INSPECT_FIELDS
+def _render_inspect(records: list[dict[str, Any]], ids_csv: str | None, top_n: int | None,
+                    fmt: str, fields_csv: str | None, max_abstract_chars: int,
+                    session_path: Path) -> tuple[dict[str, Any], str, int, list[str]]:
+    selected, missing = _select_records(records, ids_csv, top_n)
+    fields = tuple(f for f in _split_csv(fields_csv) if f in _INSPECT_FIELDS) if fields_csv else _INSPECT_FIELDS
     items = [{k: r.get(k) for k in fields} for r in selected]
-    max_abs = max(0, int(args.max_abstract_chars))
-    if args.format == "brief":
+    max_abs = max(0, int(max_abstract_chars))
+    if fmt == "brief":
         rendered = _format_inspect_brief(items, max_abstract_chars=max_abs)
         payload: dict[str, Any] = {"ok": True, "format": "brief", "rendered": rendered, "missing_ids": missing}
-    elif args.format == "markdown":
+    elif fmt == "markdown":
         rendered = _format_inspect_markdown(items, max_abstract_chars=max_abs)
         payload = {"ok": True, "format": "markdown", "markdown": rendered, "missing_ids": missing}
     else:
         payload = {"ok": True, "session_path": session_path.as_posix(), "count": len(items), "missing_ids": missing, "items": items}
         rendered = json.dumps(payload, indent=2, ensure_ascii=False)
+    return payload, rendered, len(items), missing
+
+
+def _cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
+    session_path = Path(args.session).expanduser().resolve()
+    payload, rendered, count, missing = _render_inspect(
+        load_json(session_path).get("records") or [], args.ids, args.top,
+        args.format, args.fields, args.max_abstract_chars, session_path,
+    )
     if args.out:
         out_path = Path(args.out).expanduser().resolve()
         text_out = rendered if rendered.endswith("\n") else rendered + "\n"
         write_text_atomic(out_path, text_out)
         return {
-            "ok": True, "format": args.format, "count": len(items),
+            "ok": True, "format": args.format, "count": count,
             "out_path": out_path.as_posix(), "bytes": len(rendered.encode("utf-8")),
             "missing_ids": missing, "written": True,
         }
@@ -423,11 +476,14 @@ def _cmd_export_bib(args: argparse.Namespace) -> dict[str, Any]:
     key, _ = resolve_openalex_api_key(args.openalex_api_key)
     catalog = _load_venue_catalog(session.get("extra_venues") or [])
     warnings: list[str] = []
-    if args.verify_dois:
-        to_verify = [rec for rec in selected if rec.get("doi") and rec.get("doi_verified") != "verified"]
+    if args.verify_dois or args.force_verify:
+        to_verify = [
+            rec for rec in selected
+            if rec.get("doi") and (args.force_verify or rec.get("doi_verified") != "verified")
+        ]
         if to_verify:
             checks = _verify_records_dois(to_verify, key, args.timeout, fixture, catalog,
-                                          contact_email=args.contact_email)
+                                          contact_email=args.contact_email, force=bool(args.force_verify))
             for res in checks:
                 if res.get("status") == "mismatch":
                     warnings.append(f"{res['local_id']}: rejected mismatched DOI '{res['doi']}'")
@@ -485,10 +541,13 @@ def _run_subcommand(argv: list[str]) -> int:
     p_harvest = sub.add_parser("harvest", help="Run arXiv+OpenAlex search from a plan JSON (requires setup gate).")
     p_harvest.add_argument("--plan", required=True, help="Path to plan JSON, @path, or '-' for stdin.")
     p_harvest.add_argument("--session", help="Explicit session JSON path (defaults to temp dir).")
-    p_harvest.add_argument("--top", type=int, default=60, help="Number of compact candidates to print.")
+    p_harvest.add_argument("--top", type=int, default=50, help="Number of compact candidates to print.")
     p_harvest.add_argument("--format", choices=("json", "tsv"), default="json")
+    p_harvest.add_argument("--out", help="Write formatted output to a file path and print a compact JSON confirmation.")
     p_harvest.add_argument("--no-auto-enrich-arxiv", action="store_true",
-                           help="Disable the automatic single-batch arXiv id_list enrichment for OpenAlex-only hits.")
+                           help="Disable automatic batched arXiv id_list enrichment for OpenAlex-only hits.")
+    p_harvest.add_argument("--no-auto-enrich-openalex", action="store_true",
+                           help="Disable automatic batched OpenAlex DOI enrichment for arXiv-only hits.")
     _add_api_args(p_harvest)
 
     p_list = sub.add_parser("list", help="Filter and view candidates inside an existing session.")
@@ -500,16 +559,20 @@ def _run_subcommand(argv: list[str]) -> int:
     p_list.add_argument("--year-to", type=int)
     p_list.add_argument("--venue-year-from", type=int)
     p_list.add_argument("--venue-year-to", type=int)
-    p_list.add_argument("--keyword", help="Case-insensitive substring match over title, abstract, comment, venue.")
-    p_list.add_argument("--keyword-any", help="Comma-separated case-insensitive OR substrings over title, abstract, comment, venue.")
+    p_list.add_argument("--keyword", help="Case-insensitive substring match over keyword fields.")
+    p_list.add_argument("--keyword-any", help="Comma-separated case-insensitive OR substrings over keyword fields.")
+    p_list.add_argument("--keyword-fields", help="Comma-separated fields for keyword matching (title,abstract,comment,venue).")
+    p_list.add_argument("--title-only", action="store_true", help="Shorthand for --keyword-fields title.")
+    p_list.add_argument("--exclude-keyword", help="Comma-separated case-insensitive substrings to exclude.")
     p_list.add_argument("--has-eprint", action="store_true", help="Keep only records that have an arXiv eprint ID.")
     p_list.add_argument("--exclude-hosts", help="Comma-separated substrings to exclude by venue/canonical_venue (or doi/url if no arXiv ID).")
     p_list.add_argument("--exclude-non-arxiv-preprints", action="store_true", help="Exclude preprint records without an arXiv eprint ID.")
     p_list.add_argument("--include-artifacts", action="store_true", help="Include repository dataset/artifact rows.")
     p_list.add_argument("--sort-by", choices=("score", "date", "citations"), default="score")
     p_list.add_argument("--offset", type=int, default=0)
-    p_list.add_argument("--limit", type=int, default=60)
+    p_list.add_argument("--limit", type=int, default=50)
     p_list.add_argument("--format", choices=("json", "tsv"), default="json")
+    p_list.add_argument("--out", help="Write formatted output to a file path and print a compact JSON confirmation.")
 
     p_resolve = sub.add_parser("resolve", help="Resolve IDs/DOIs/web records into a session and cross-check DOIs.")
     p_resolve.add_argument("--session", help="Session JSON path (creates a new temp session if omitted).")
@@ -520,11 +583,16 @@ def _run_subcommand(argv: list[str]) -> int:
                            help="Cross-enrich newly added/updated records (or all single-source records when no new inputs are passed).")
     p_resolve.add_argument("--enrich-all", action="store_true",
                            help="Force cross-enriching all single-source records in the session.")
-    p_resolve.add_argument("--enrich-ids", help="Optional CSV of local_ids to restrict --enrich.")
+    p_resolve.add_argument("--enrich-ids", help="Optional CSV of local_ids to enrich (implies --enrich).")
     p_resolve.add_argument("--verify-dois", action="store_true", help="Check DOI titles against record titles.")
-    p_resolve.add_argument("--verify-ids", help="Optional CSV of local_ids to restrict --verify-dois.")
+    p_resolve.add_argument("--verify-ids", help="Optional CSV of local_ids to verify (implies --verify-dois).")
+    p_resolve.add_argument("--force-verify", action="store_true", help="Re-verify DOIs even if already verified or source-trusted.")
     p_resolve.add_argument("--compact", action="store_true",
                            help="Emit compact summary counts, showing only mismatch/error entries in doi_checks.")
+    p_resolve.add_argument("--inspect-ids", help="Optional CSV of local_ids for --inspect-out.")
+    p_resolve.add_argument("--inspect-format", choices=("json", "markdown", "brief"), default="markdown")
+    p_resolve.add_argument("--inspect-out", help="Write formatted inspection output atomically after resolve.")
+    p_resolve.add_argument("--max-abstract-chars", type=int, default=0, help="Truncate abstracts for --inspect-out.")
     _add_api_args(p_resolve)
 
     p_inspect = sub.add_parser("inspect", help="Print full metadata and abstracts for selected papers.")
@@ -542,6 +610,7 @@ def _run_subcommand(argv: list[str]) -> int:
     p_export.add_argument("--out-bib", required=True, help="Destination BibTeX path.")
     p_export.add_argument("--append", action="store_true")
     p_export.add_argument("--verify-dois", action="store_true", help="Cross-check unverified DOIs before exporting.")
+    p_export.add_argument("--force-verify", action="store_true", help="Re-verify all DOIs before exporting.")
     _add_api_args(p_export)
 
     args = parser.parse_args(argv)
@@ -561,21 +630,51 @@ def _run_subcommand(argv: list[str]) -> int:
     except Exception as exc:  # noqa: BLE001 - CLI boundary
         print_json({"ok": False, "error": str(exc)})
         return 1
-    if args.command == "harvest" and args.format == "tsv" and payload.get("ok"):
+    if args.command == "harvest" and payload.get("ok"):
         st = payload.get("stats") or {}
-        dropped_note = f" | dropped_queries: {json.dumps(st['dropped_queries'])}" if st.get("dropped_queries") else ""
-        headers = [
-            f"# session_path: {payload['session_path']}",
-            f"# total_candidates: {payload['total_candidates']} | returned: {payload['returned_count']} | filtered_artifacts: {st.get('filtered_artifacts', 0)} | auto_enriched_arxiv: {st.get('auto_enriched_arxiv', 0)}{dropped_note} | timing_s: {json.dumps(payload.get('timing_seconds') or {})}",
-            f"# tiers: {json.dumps(st.get('venue_tier_counts') or {})} | statuses: {json.dumps(st.get('venue_status_counts') or {})} | errors: {json.dumps(st.get('errors') or {})}",
-        ]
-        print(_format_compact_tsv(payload.get("candidates") or [], headers))
+        if args.format == "tsv":
+            dropped_note = f" | dropped_queries: {json.dumps(st['dropped_queries'])}" if st.get("dropped_queries") else ""
+            extra_ccf_note = (
+                f" | extra_ccf_a_beyond_top: {','.join(st['extra_ccf_a_beyond_top'])}"
+                if st.get("extra_ccf_a_beyond_top") else ""
+            )
+            headers = [
+                f"# session_path: {payload['session_path']}",
+                f"# total_candidates: {payload['total_candidates']} | returned: {payload['returned_count']} | filtered_artifacts: {st.get('filtered_artifacts', 0)} | auto_enriched_arxiv: {st.get('auto_enriched_arxiv', 0)} | auto_enriched_oa: {st.get('auto_enriched_openalex', 0)}{dropped_note}{extra_ccf_note} | timing_s: {json.dumps(payload.get('timing_seconds') or {})}",
+                f"# tiers: {json.dumps(st.get('venue_tier_counts') or {})} | statuses: {json.dumps(st.get('venue_status_counts') or {})} | errors: {json.dumps(st.get('errors') or {})}",
+            ]
+            rendered = _format_compact_tsv(payload.get("candidates") or [], headers)
+        else:
+            rendered = json.dumps(payload, indent=2, ensure_ascii=False)
+        if args.out:
+            out_path = Path(args.out).expanduser().resolve()
+            write_text_atomic(out_path, rendered if rendered.endswith("\n") else rendered + "\n")
+            print_json({
+                "ok": True, "format": args.format, "session_path": payload["session_path"],
+                "total_candidates": payload["total_candidates"], "returned_count": payload["returned_count"],
+                "out_path": out_path.as_posix(), "bytes": len(rendered.encode("utf-8")), "written": True,
+            })
+            return 0
+        print(rendered)
         return 0
-    if args.command == "list" and args.format == "tsv" and payload.get("ok"):
-        headers = [
-            f"# matched: {payload['matched_count']}/{payload['total_in_session']} | offset: {payload['offset']} | returned: {payload['returned_count']}",
-        ]
-        print(_format_compact_tsv(payload.get("candidates") or [], headers))
+    if args.command == "list" and payload.get("ok"):
+        if args.format == "tsv":
+            headers = [
+                f"# matched: {payload['matched_count']}/{payload['total_in_session']} | offset: {payload['offset']} | returned: {payload['returned_count']}",
+            ]
+            rendered = _format_compact_tsv(payload.get("candidates") or [], headers)
+        else:
+            rendered = json.dumps(payload, indent=2, ensure_ascii=False)
+        if args.out:
+            out_path = Path(args.out).expanduser().resolve()
+            write_text_atomic(out_path, rendered if rendered.endswith("\n") else rendered + "\n")
+            print_json({
+                "ok": True, "format": args.format, "matched_count": payload["matched_count"],
+                "returned_count": payload["returned_count"],
+                "out_path": out_path.as_posix(), "bytes": len(rendered.encode("utf-8")), "written": True,
+            })
+            return 0
+        print(rendered)
         return 0
     if args.command == "inspect" and args.format in ("markdown", "brief") and not args.out:
         print(payload.get("markdown", "") if args.format == "markdown" else payload.get("rendered", ""))
