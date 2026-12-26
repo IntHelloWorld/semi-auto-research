@@ -1,0 +1,35 @@
+# semi-auto-research
+
+A harness-agnostic, OS-agnostic Agent Skill for human-in-the-loop automated research in computer science and
+software engineering. The skill lives in [`skills/semi-auto-research/`](skills/semi-auto-research/SKILL.md).
+
+## What it enforces
+
+- **Versioned, human-gated stages**: ideation → plan → experiments → paper. Each gate requires a validated
+  contract, the previous gate, and a recorded user approval note.
+- **No goalpost moving**: approved documents, Gate-3 results, and approved papers are hash-locked. Any edit is
+  reported as drift and blocks every gate. Changes require a new version.
+- **Circuit breakers**: plans declare machine-readable falsification rules. `register_run.py` evaluates them on
+  every run; a falsified run halts further runs and gates until the user chooses to revise the plan or pivot the idea.
+- **A tidy research repository**: six top-level directories. Heavy data and per-run outputs live in git-ignored
+  `artifacts/`. Hygiene audits are `.gitignore`-aware.
+- **Traceable papers**: citations need provenance and a locator (optionally re-verified online), and paper numbers
+  come from registered runs through generated LaTeX macros.
+
+```text
+<repo>/  research_state.json  docs/{ideation,plans}/vN/  src/  third_party/
+         experiments/plan_vN/  paper/vN/  artifacts/{datasets,plan_vN/<run_id>}/
+```
+
+## Install
+
+Copy or symlink `skills/semi-auto-research/` into your harness's skills directory. Examples:
+`.agents/skills/` (Antigravity and cross-tool), `~/.gemini/config/skills/`, `.claude/skills/`,
+or `~/.codex/skills/`. Antigravity can also reference this repo's `skills/` folder from `.agents/skills.json`.
+The scripts require only Python 3.9+ (standard library); Git is optional but recommended.
+
+## Develop
+
+```bash
+python -m unittest discover -s tests -v
+```
