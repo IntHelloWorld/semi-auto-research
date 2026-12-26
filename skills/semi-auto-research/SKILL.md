@@ -28,9 +28,11 @@ description: >-
 6. **English codebase.** Code, paths, identifiers, logs, and commits are English. Talk to the user in their
    language; narrative docs follow `languages.docs`, the paper follows `languages.paper`.
 7. **Local first.** Use [remote-execution.md](references/remote-execution.md) only when the user asks.
-8. **OpenAlex gate before literature search.** Any literature search (Stage 01 or standalone) MUST begin with
-   `lit_search.py check`. If OpenAlex is not configured, halt immediately and ask the user to set a free API key
-   before running any search (never bypass via arXiv-only or web search first).
+8. **Literature setup gate.** Any literature search (Stage 01 or standalone) MUST begin with
+   `lit_search.py check`. If either the OpenAlex API key or the CrossRef Polite Pool `contact_email` is missing or
+   invalid, halt immediately and ask the user to configure both
+   (`lit_search.py setup --openalex-key <KEY> --contact-email <EMAIL>`) before running any search (never bypass via
+   arXiv-only or web search first).
 
 ## Start or Resume
 
@@ -61,7 +63,7 @@ description: >-
 | `status.py` | Dashboard and recommended next action. |
 | `init_repo.py` | Scaffold a repository (never overwrites existing files). |
 | `new_version.py` | Pass a gate (`--approve-current`) or create the next version (`--reason` when superseding). |
-| `lit_search.py` | Script-first literature pipeline (`check`, `setup`, `harvest`, `resolve`, `inspect`, `export-bib`) defaulting to arXiv + OpenAlex (with CrossRef DOI fallback and opt-in DBLP), CCF-A/top-AI tagging, DOI mismatch checks, temp sessions, and an unbypassable OpenAlex gate (legacy flags preserved). |
+| `lit_search.py` | Script-first literature pipeline (`check`, `setup`, `harvest`, `resolve`, `inspect`, `export-bib`) across arXiv + OpenAlex (with CrossRef Polite Pool DOI fallback), CCF-A/top-AI tagging, DOI mismatch checks, temp sessions, and an unbypassable OpenAlex + contact-email setup gate (legacy flags preserved). |
 | `verify_bib.py` | BibTeX syntax, duplicates, provenance, locators; `--online` re-checks titles via DOI/arXiv. |
 | `register_run.py` | Record a run, auto-evaluate circuit breakers, hash artifacts, enforce retry/dirty/freeze rules. |
 | `validate_contract.py` | Stage contracts, approval locks, citations, traceability, macro freshness. |

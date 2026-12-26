@@ -7,13 +7,17 @@
 2. **Search literature (script-first subcommand pipeline).**
    Use `lit_search.py` subcommands so the script owns query compilation, multi-source merging, rate limiting,
    venue classification, session storage (in a temp directory outside the repo), and DOI cross-checking.
-   - **Step 2.1 — OpenAlex hard gate (mandatory).** Run `lit_search.py check` before any search (Stage 01 or
-     standalone). If it exits non-zero or reports `needs_api_key: true`, **stop immediately** and prompt the user:
-     create a free instant key at `https://openalex.org/settings/api` ($1/day free budget, 30 req/s), then either
-     (a) share the key to save locally via `lit_search.py setup --openalex-key <KEY>`
-     (`~/.config/semi-auto-research/config.json`, never inside the repo), or (b) set `OPENALEX_API_KEY` or run
-     `lit_search.py setup --openalex-key` in their terminal. Do **not** run arXiv, DBLP, or web searches until
-     OpenAlex is configured (`harvest` enforces this gate and provides no bypass flag).
+   - **Step 2.1 — Initial setup gate (mandatory).** Run `lit_search.py check` before any search (Stage 01 or
+     standalone). Both an **OpenAlex API key** and a real **CrossRef Polite Pool `contact_email`** (not a
+     placeholder domain such as `example.org`) are required. If `check` exits non-zero or `missing_requirements` is
+     non-empty, **stop immediately** and prompt the user:
+     1. Create a free instant OpenAlex key at `https://openalex.org/settings/api` ($1/day free budget, 30 req/s).
+     2. Provide a real contact email so CrossRef routes requests through its higher-quota Polite Pool.
+     3. Save both via `lit_search.py setup --openalex-key <KEY> --contact-email <EMAIL>`
+        (`~/.config/semi-auto-research/config.json`, never inside the repo), or set `OPENALEX_API_KEY` and
+        `SEMI_AUTO_RESEARCH_CONTACT_EMAIL` in their terminal.
+     Do **not** run arXiv or web searches until both are configured (`harvest` enforces this gate with no bypass
+     flag).
    - **Step 2.2 — Plan & harvest.** Write a concise search plan JSON and pipe it via stdin (`--plan -`, avoiding
      shell quoting issues):
      ```json
@@ -32,18 +36,16 @@
        "per_query_limit": 25
      }
      ```
-     Run `lit_search.py harvest --plan -`. It defaults to arXiv (date, relevance, and venue-comment sweeps) and
+     Run `lit_search.py harvest --plan -`. It queries arXiv (date, relevance, and venue-comment sweeps) and
      OpenAlex, merges duplicates across sources, tags venues against `assets/venues.json` (`ccf_a`, `top_ai`,
      `accepted_main`, `accepted_workshop`, `accepted_other_track`, `under_review`, `preprint`), stores the full
      corpus in a temp `session.json`, and prints a compact ranked table (`P001`, ...) without full abstracts.
-     DBLP is supported as an opt-in source (`"sources": ["arxiv", "openalex", "dblp"]`); it fails fast without
-     retrying if `dblp.org` serves an anti-bot HTML challenge.
    - **Step 2.3 — Bounded harness web supplement.** Review the compact table and `stats` coverage breakdown. Run
      only 2–4 targeted harness web searches (e.g., `search_web` / WebSearch) for blind spots such as freshly
      accepted CCF-A programs, OpenReview notices, or system nicknames not yet indexed. Collect arXiv IDs/DOIs.
    - **Step 2.4 — Resolve & cross-check DOIs.** Merge web findings back into the session and verify arXiv-attached
-     DOIs (OpenAlex 0-credit single-DOI lookup with best-effort CrossRef fallback; mismatched DOIs are stripped
-     and flagged):
+     DOIs (OpenAlex 0-credit single-DOI lookup with CrossRef Polite Pool `mailto=` fallback; mismatched DOIs are
+     stripped and flagged):
      ```
      lit_search.py resolve --session <session_path> --arxiv-ids 2610.11858,2611.26256 --dois 10.1145/... --verify-dois
      ```
@@ -55,7 +57,7 @@
      lit_search.py inspect --session <session_path> --ids P001,P004 --format markdown
      lit_search.py export-bib --session <session_path> --ids P001,P004 --out-bib <repo>/docs/ideation/vX/literature.bib --append --verify-dois
      ```
-     `export-bib` picks the highest-authority provenance source (`openalex` > `dblp` > `crossref` > `arxiv` >
+     `export-bib` picks the highest-authority provenance source (`openalex` > `crossref` > `arxiv` >
      `web_search`), omits any rejected mismatched DOI, and deduplicates keys and titles on `--append`.
 3. **Verify.** `verify_bib.py --bib <bib> --require-provenance` (add `--online` when the network allows; it
    re-resolves DOIs/arXiv ids and rejects title mismatches).

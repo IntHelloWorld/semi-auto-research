@@ -1,4 +1,4 @@
-"""Zero-dependency literature search pipeline (arXiv, DBLP, OpenAlex, CrossRef) with provenance BibTeX."""
+"""Zero-dependency literature search pipeline (arXiv, OpenAlex, CrossRef) with provenance BibTeX."""
 
 from __future__ import annotations
 
@@ -21,14 +21,18 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (  # noqa: E402
+    CONTACT_EMAIL_ENV,
+    CROSSREF_MAILTO_ENV,
     OPENALEX_API_KEY_ENV,
     OPENALEX_SETUP_URL,
     http_get,
+    is_valid_contact_email,
     load_json,
     load_user_config,
     mask_secret,
     now_utc_iso,
     print_json,
+    resolve_contact_email,
     resolve_openalex_api_key,
     save_user_config,
     skill_root,
@@ -37,10 +41,10 @@ from _common import (  # noqa: E402
 )
 from verify_bib import parse_bib_file  # noqa: E402
 
-_SOURCES = ("arxiv", "openalex", "dblp")
+_SOURCES = ("arxiv", "openalex")
 _SUBCOMMANDS = frozenset({"check", "setup", "harvest", "resolve", "inspect", "export-bib"})
-_PROVENANCE_PRIORITY = ("openalex", "dblp", "crossref", "arxiv", "web_search", "doi", "user_provided")
-_OFFICIAL_SOURCES = frozenset({"openalex", "dblp", "crossref"})
+_PROVENANCE_PRIORITY = ("openalex", "crossref", "arxiv", "web_search", "doi", "user_provided")
+_OFFICIAL_SOURCES = frozenset({"openalex", "crossref"})
 _STOPWORDS = frozenset({"a", "an", "the", "of", "for", "on", "in", "to", "with", "and", "or", "by"})
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _ARXIV_NS = "{http://arxiv.org/schemas/atom}"
@@ -48,7 +52,6 @@ _ARXIV_ID_RE = re.compile(r"(\d{4}\.\d{4,5}|[a-z\-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d
 _DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
 _ARXIV_FIELD_PREFIX = {"all": "all", "title": "ti", "abstract": "abs"}
 _ARXIV_PAUSE_SECONDS = 3.1
-_DBLP_PAUSE_SECONDS = 1.0
 _SESSION_DIR_ENV = "SEMI_AUTO_RESEARCH_LIT_SESSION_DIR"
 _TITLE_MERGE_THRESHOLD = 0.60
 _DOI_VERIFY_THRESHOLD = 0.90
@@ -77,7 +80,6 @@ _OTHER_TRACK_CUE_RE = re.compile(
 _YEAR_4_RE = re.compile(r"\b(20[2-3]\d)\b")
 _YEAR_2_RE = re.compile(r"(?<=[A-Za-z])['\u2019-]?([2-3]\d)\b")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_DBLP_AUTHOR_SUFFIX_RE = re.compile(r"\s+\d{4}$")
 _ABBREV_DOT_RE = re.compile(r"\b(Proc|e\.g|i\.e|et al|Dr|Prof|Vol|No|pp|cf|vs|Fig|Tab)\.\s+", re.IGNORECASE)
 _CLAUSE_SPLIT_RE = re.compile(r"\.\s+|;\s+|\n+")
 _DEFAULT_COMMENT_VENUES = (
@@ -94,10 +96,6 @@ _TIER_SCORE = {
 
 class _RateLimitError(ValueError):
     """Raised on HTTP 429 so callers can attach actionable setup guidance."""
-
-
-class _BotChallengeError(ValueError):
-    """Raised when an API endpoint returns an HTML anti-bot challenge instead of JSON."""
 
 
 def _ascii(text: str) -> str:
@@ -184,8 +182,7 @@ def _bibtex(rec: dict[str, Any], queried_at: str) -> str:
 
 def _rec(source: str, rid: Any, etype: str, title: Any, authors: list[str], year: Any, venue: Any,
          doi: Any = "", url: Any = "", eprint: str = "", published: str = "", summary: str = "",
-         comment: str = "", categories: list[str] | None = None, cited_by_count: int | None = None,
-         dblp_stream: str = "") -> dict[str, Any]:
+         comment: str = "", categories: list[str] | None = None, cited_by_count: int | None = None) -> dict[str, Any]:
     return {
         "id": str(rid or ""),
         "source": source,
@@ -202,7 +199,6 @@ def _rec(source: str, rid: Any, etype: str, title: Any, authors: list[str], year
         "comment": _collapse(comment),
         "categories": categories or [],
         "cited_by_count": cited_by_count,
-        "dblp_stream": dblp_stream,
     }
 
 
@@ -215,11 +211,30 @@ def _openalex_setup_hint(reason: str) -> dict[str, Any]:
         "setup_url": OPENALEX_SETUP_URL,
         "env_var": OPENALEX_API_KEY_ENV,
         "config_path": cfg_path,
-        "cli_setup": "python lit_search.py setup --openalex-key <YOUR_KEY>",
+        "cli_setup": "python lit_search.py setup --openalex-key <YOUR_KEY> --contact-email <YOUR_EMAIL>",
         "instructions": (
             f"Create a free OpenAlex API key at {OPENALEX_SETUP_URL} (instant signup, $1/day free budget). "
-            f"Then either pass it to `python lit_search.py setup --openalex-key <YOUR_KEY>` "
+            f"Then either pass it to `python lit_search.py setup --openalex-key <YOUR_KEY> --contact-email <YOUR_EMAIL>` "
             f"(stored outside the repo at {cfg_path}) or set the {OPENALEX_API_KEY_ENV} environment variable."
+        ),
+    }
+
+
+def _crossref_setup_hint(reason: str) -> dict[str, Any]:
+    cfg_path = user_config_path().as_posix()
+    return {
+        "source": "crossref",
+        "needs_contact_email": True,
+        "reason": reason,
+        "env_var": CONTACT_EMAIL_ENV,
+        "fallback_env_var": CROSSREF_MAILTO_ENV,
+        "config_path": cfg_path,
+        "cli_setup": "python lit_search.py setup --contact-email <YOUR_EMAIL>",
+        "instructions": (
+            f"Provide a real contact email (not a placeholder like example.org) so CrossRef routes requests "
+            f"through its higher-quota Polite Pool. Save it via "
+            f"`python lit_search.py setup --contact-email <YOUR_EMAIL>` (stored outside the repo at {cfg_path}) "
+            f"or set the {CONTACT_EMAIL_ENV} environment variable."
         ),
     }
 
@@ -315,71 +330,6 @@ def _parse_openalex(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
-def _extract_dblp_authors(info: dict[str, Any]) -> list[str]:
-    raw_authors = (info.get("authors") or {}).get("author")
-    if raw_authors is None:
-        return []
-    items = raw_authors if isinstance(raw_authors, list) else [raw_authors]
-    out: list[str] = []
-    for item in items:
-        if isinstance(item, dict):
-            name = str(item.get("text") or item.get("@text") or "")
-        else:
-            name = str(item or "")
-        cleaned = _DBLP_AUTHOR_SUFFIX_RE.sub("", _collapse(name)).strip()
-        if cleaned:
-            out.append(cleaned)
-    return out
-
-
-def _parse_dblp(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    hits_obj = (payload.get("result") or {}).get("hits") or {}
-    raw_hits = hits_obj.get("hit")
-    if not raw_hits:
-        return []
-    hits = raw_hits if isinstance(raw_hits, list) else [raw_hits]
-    out: list[dict[str, Any]] = []
-    for hit in hits:
-        if not isinstance(hit, dict):
-            continue
-        info = hit.get("info") or {}
-        if not isinstance(info, dict):
-            continue
-        title = _collapse(info.get("title") or "").rstrip(".")
-        if not title:
-            continue
-        key = str(info.get("key") or hit.get("@id") or "")
-        stream_parts = key.split("/")
-        dblp_stream = "/".join(stream_parts[:2]) if len(stream_parts) >= 2 and stream_parts[0] in ("conf", "journals") else ""
-        raw_venue = info.get("venue")
-        if isinstance(raw_venue, list):
-            venue = _collapse(" ".join(str(v) for v in raw_venue if v))
-        else:
-            venue = _collapse(raw_venue or "")
-        year = str(info.get("year") or "").strip()
-        raw_type = str(info.get("type") or "").lower()
-        is_corr = venue.lower() == "corr" or dblp_stream.lower() == "journals/corr"
-        if is_corr:
-            venue = "arXiv preprint"
-            etype = "misc"
-        elif "conference" in raw_type or "workshop" in raw_type:
-            etype = "inproceedings"
-        elif "journal" in raw_type:
-            etype = "article"
-        else:
-            etype = "misc"
-        ee_raw = info.get("ee")
-        ee_list = [str(x) for x in ee_raw] if isinstance(ee_raw, list) else ([str(ee_raw)] if ee_raw else [])
-        eprint = _extract_arxiv_from_urls(ee_list)
-        doi = _normalize_doi(str(info.get("doi") or "")) if info.get("doi") else ""
-        url = str(info.get("url") or (ee_list[0] if ee_list else "")).strip()
-        out.append(_rec(
-            "dblp", key, etype, title, _extract_dblp_authors(info), year, venue,
-            doi=doi, url=url, eprint=eprint, published=year, dblp_stream=dblp_stream,
-        ))
-    return out
-
-
 def _parse_crossref_item(payload: dict[str, Any]) -> list[dict[str, Any]]:
     msg = payload.get("message") if isinstance(payload.get("message"), dict) else payload
     if not isinstance(msg, dict):
@@ -469,29 +419,42 @@ def _build_openalex_url(query: str, field: str, year_from: int | None, year_to: 
     return f"https://api.openalex.org/works?{urllib.parse.urlencode(params, safe=':,><')}"
 
 
-def _build_dblp_url(query: str, limit: int, offset: int = 0) -> str:
-    params = {"q": query, "format": "json", "h": limit, "f": offset}
-    return f"https://dblp.org/search/publ/api?{urllib.parse.urlencode(params)}"
+def _build_crossref_doi_url(doi: str, contact_email: str | None = None) -> str:
+    norm_doi = _normalize_doi(doi)
+    url = f"https://api.crossref.org/works/{urllib.parse.quote(norm_doi, safe='')}"
+    if contact_email:
+        url += f"?mailto={urllib.parse.quote(contact_email, safe='')}"
+    return url
 
 
-def _fetch_json_with_429(url: str, timeout: int, retry_once: bool = True, source_name: str = "API") -> dict[str, Any]:
+def _fetch_json_with_429(url: str, timeout: int, retry_once: bool = True, source_name: str = "API",
+                         headers: dict[str, str] | None = None) -> dict[str, Any]:
     try:
-        body = http_get(url, timeout)
+        body = http_get(url, timeout, headers=headers)
     except urllib.error.HTTPError as exc:
         raw_body = exc.read().decode("utf-8", errors="replace")
         detail = raw_body[:240].strip() or str(getattr(exc, "reason", "") or ("Too Many Requests" if exc.code == 429 else ""))
-        retry_after = None
+        retry_after: float | None = None
         try:
             err_json = json.loads(raw_body)
             if isinstance(err_json, dict):
                 detail = str(err_json.get("message") or err_json.get("error") or detail)
-                retry_after = err_json.get("retryAfter")
+                raw_retry = err_json.get("retryAfter")
+                if isinstance(raw_retry, (int, float)):
+                    retry_after = float(raw_retry)
         except json.JSONDecodeError:
             pass
+        if retry_after is None and exc.headers:
+            hdr_retry = exc.headers.get("Retry-After")
+            if hdr_retry:
+                try:
+                    retry_after = float(hdr_retry.strip())
+                except ValueError:
+                    retry_after = None
         if exc.code == 429:
-            if retry_once and isinstance(retry_after, (int, float)) and 0 < retry_after <= 3:
-                time.sleep(float(retry_after))
-                return _fetch_json_with_429(url, timeout, retry_once=False, source_name=source_name)
+            if retry_once and retry_after is not None and 0 < retry_after <= 3:
+                time.sleep(retry_after)
+                return _fetch_json_with_429(url, timeout, retry_once=False, source_name=source_name, headers=headers)
             raise _RateLimitError(f"HTTP 429: {detail}") from exc
         raise ValueError(f"HTTP {exc.code}: {detail}") from exc
     return _decode_json_object(body, source_name)
@@ -501,15 +464,6 @@ def _decode_json_object(body: str, source_name: str = "API") -> dict[str, Any]:
     try:
         data = json.loads(body)
     except json.JSONDecodeError as exc:
-        head = body[:600].lstrip().lower()
-        if (
-            head.startswith("<!doctype html")
-            or head.startswith("<html")
-            or any(tok in head for tok in ("not a bot", "anubis", "captcha", "verify you are human"))
-        ):
-            raise _BotChallengeError(
-                f"{source_name} returned an anti-bot HTML challenge instead of JSON"
-            ) from exc
         raise ValueError(f"non-JSON response ({exc.msg}) from {source_name}: {_collapse(body)[:120]!r}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object from {source_name}")
@@ -538,9 +492,12 @@ def _load_json_arg(spec: str) -> Any:
 
 
 def _resolve_single_doi(doi: str, key: str | None, timeout: int,
-                        fixture: dict[str, Any] | None) -> tuple[list[dict[str, Any]], str | None]:
-    """Lookup one DOI via OpenAlex (0-credit single entity), falling back to CrossRef."""
+                        fixture: dict[str, Any] | None,
+                        contact_email: str | None = None) -> tuple[list[dict[str, Any]], str | None]:
+    """Lookup one DOI via OpenAlex (0-credit single entity), falling back to CrossRef Polite Pool."""
     norm_doi = _normalize_doi(doi)
+    effective_email, _ = resolve_contact_email(contact_email)
+    req_headers = {"User-Agent": f"SemiAutoResearch/1.0 (mailto:{effective_email})"} if contact_email else None
     sim_errors = (fixture or {}).get("errors") or {}
     oa_error: str | None = None
     try:
@@ -561,7 +518,7 @@ def _resolve_single_doi(doi: str, key: str | None, timeout: int,
             url = f"https://api.openalex.org/works/https://doi.org/{urllib.parse.quote(norm_doi, safe='/')}"
             if key:
                 url += f"?api_key={urllib.parse.quote(key, safe='')}"
-            payload = _fetch_json_with_429(url, timeout, source_name="OpenAlex")
+            payload = _fetch_json_with_429(url, timeout, source_name="OpenAlex", headers=req_headers)
         parsed = _parse_openalex(payload)
         if parsed:
             return parsed, None
@@ -577,8 +534,8 @@ def _resolve_single_doi(doi: str, key: str | None, timeout: int,
             if not payload:
                 raise ValueError(f"DOI not found in CrossRef fixture: {norm_doi}")
         else:
-            cr_url = f"https://api.crossref.org/works/{urllib.parse.quote(norm_doi, safe='')}"
-            payload = _fetch_json_with_429(cr_url, timeout, source_name="CrossRef")
+            cr_url = _build_crossref_doi_url(norm_doi, effective_email)
+            payload = _fetch_json_with_429(cr_url, timeout, source_name="CrossRef", headers=req_headers)
         parsed = _parse_crossref_item(payload)
         if parsed:
             return parsed, oa_error
@@ -593,7 +550,6 @@ def _resolve_single_doi(doi: str, key: str | None, timeout: int,
 def _compile_venue_entry(raw: dict[str, Any]) -> dict[str, Any]:
     canonical = str(raw.get("canonical") or "").strip()
     tier = str(raw.get("tier") or "custom").strip()
-    streams = [str(s).strip().lower() for s in raw.get("dblp_streams") or [] if str(s).strip()]
     ci_aliases = [str(a).strip() for a in raw.get("aliases") or [] if str(a).strip()]
     cs_aliases = [str(a).strip() for a in raw.get("case_sensitive_aliases") or [] if str(a).strip()]
     if canonical and canonical not in ci_aliases and canonical not in cs_aliases:
@@ -603,7 +559,7 @@ def _compile_venue_entry(raw: dict[str, Any]) -> dict[str, Any]:
         patterns.append(re.compile(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", re.IGNORECASE))
     for alias in sorted(cs_aliases, key=len, reverse=True):
         patterns.append(re.compile(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])"))
-    return {"canonical": canonical, "tier": tier, "dblp_streams": streams, "patterns": patterns}
+    return {"canonical": canonical, "tier": tier, "patterns": patterns}
 
 
 def _load_venue_catalog(extra_venues: list[Any] | None = None) -> list[dict[str, Any]]:
@@ -623,12 +579,7 @@ def _load_venue_catalog(extra_venues: list[Any] | None = None) -> list[dict[str,
     return entries
 
 
-def _match_venue_in_text(text: str, catalog: list[dict[str, Any]], dblp_stream: str = "") -> dict[str, Any] | None:
-    if dblp_stream:
-        stream_low = dblp_stream.lower()
-        for entry in catalog:
-            if stream_low in entry["dblp_streams"]:
-                return entry
+def _match_venue_in_text(text: str, catalog: list[dict[str, Any]]) -> dict[str, Any] | None:
     for entry in catalog:
         for pat in entry["patterns"]:
             if pat.search(text):
@@ -664,12 +615,11 @@ def _classify_track(text: str, is_comment: bool = False) -> str:
 
 def _classify_venue(rec: dict[str, Any], catalog: list[dict[str, Any]]) -> dict[str, Any]:
     raw_venue = _collapse(rec.get("venue") or "")
-    dblp_stream = str(rec.get("dblp_stream") or "").strip()
     is_official_venue = bool(raw_venue) and raw_venue.lower() not in _PREPRINT_VENUES
 
-    if is_official_venue or (dblp_stream and dblp_stream.lower() != "journals/corr"):
-        matched = _match_venue_in_text(raw_venue, catalog, dblp_stream=dblp_stream)
-        evidence = next((s for s in ("dblp", "openalex", "crossref") if s in (rec.get("sources") or [rec.get("source")])),
+    if is_official_venue:
+        matched = _match_venue_in_text(raw_venue, catalog)
+        evidence = next((s for s in ("openalex", "crossref") if s in (rec.get("sources") or [rec.get("source")])),
                         rec.get("source") or "none")
         year = _extract_clause_year(raw_venue, str(rec.get("year") or ""))
         status = _classify_track(raw_venue, is_comment=False)
@@ -772,8 +722,6 @@ def _merge_two(cur: dict[str, Any], inc: dict[str, Any]) -> bool:
         cur.get("entry_type") not in ("inproceedings", "article") or src in _OFFICIAL_SOURCES
     ):
         cur["entry_type"] = inc["entry_type"]
-    if inc.get("dblp_stream") and not cur.get("dblp_stream"):
-        cur["dblp_stream"] = inc["dblp_stream"]
 
     # Authors, summary, metadata
     if len(inc.get("authors") or []) > len(cur.get("authors") or []):
@@ -845,14 +793,15 @@ def _merge_into_records(records: list[dict[str, Any]], incoming: list[dict[str, 
 
 
 def _verify_record_doi(rec: dict[str, Any], key: str | None, timeout: int,
-                       fixture: dict[str, Any] | None, catalog: list[dict[str, Any]]) -> dict[str, Any]:
+                       fixture: dict[str, Any] | None, catalog: list[dict[str, Any]],
+                       contact_email: str | None = None) -> dict[str, Any]:
     doi = _normalize_doi(rec.get("doi") or "") if rec.get("doi") else ""
     if not doi:
         return {"local_id": rec.get("local_id"), "status": "no_doi"}
     if rec.get("doi_verified") == "verified":
         return {"local_id": rec.get("local_id"), "doi": doi, "status": "already_verified"}
     try:
-        resolved_list, oa_err = _resolve_single_doi(doi, key, timeout, fixture)
+        resolved_list, oa_err = _resolve_single_doi(doi, key, timeout, fixture, contact_email=contact_email)
     except ValueError as exc:
         msg = f"doi_check_failed ({doi}): {exc}"
         if msg not in rec["warnings"]:
@@ -1028,18 +977,6 @@ def _compile_plan_queries(plan: dict[str, Any]) -> dict[str, list[dict[str, Any]
     for eq in extra_queries + (explicit_queries[1:] if not facet_lists else explicit_queries):
         oa_specs.append({"query": eq, "field": "title_and_abstract", "sort_by": "relevance", "tag": "extra"})
 
-    dblp_queries: list[str] = []
-    if len(facet_lists) >= 2:
-        for t0 in facet_lists[0][:2]:
-            for t1 in facet_lists[1][:2]:
-                dblp_queries.append(f"{t0} {t1}")
-    elif facet_lists:
-        dblp_queries.extend(facet_lists[0][:max_q])
-    for eq in extra_queries + explicit_queries:
-        if eq not in dblp_queries:
-            dblp_queries.append(eq)
-    dblp_specs = [{"query": q, "tag": "keyword"} for q in dblp_queries]
-
     # Preserve extra query diversity when capping
     def _cap(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if len(specs) <= max_q:
@@ -1051,7 +988,7 @@ def _compile_plan_queries(plan: dict[str, Any]) -> dict[str, list[dict[str, Any]
             return core[:max_q - keep_extra] + extras[:keep_extra]
         return specs[:max_q]
 
-    return {"arxiv": _cap(arxiv_specs), "openalex": _cap(oa_specs), "dblp": dblp_specs[:max_q]}
+    return {"arxiv": _cap(arxiv_specs), "openalex": _cap(oa_specs)}
 
 
 # ---------------------------------------------------------------- subcommand handlers
@@ -1071,6 +1008,50 @@ def _handle_set_openalex_key(raw_key: str) -> dict[str, Any]:
         "action": "set_openalex_key",
         "config_path": path.as_posix(),
         "masked_key": mask_secret(key),
+    }
+
+
+def _handle_setup(raw_key: str | None, raw_email: str | None) -> dict[str, Any]:
+    if raw_key is None and raw_email is None:
+        raise ValueError("Provide --openalex-key and/or --contact-email")
+    cfg = load_user_config()
+    if raw_key is not None:
+        key = raw_key
+        if not key:
+            key = getpass.getpass("OpenAlex API key: ") if sys.stdin.isatty() else sys.stdin.readline()
+        key = key.strip()
+        if not key:
+            raise ValueError("OpenAlex API key cannot be empty")
+        cfg["openalex_api_key"] = key
+    if raw_email is not None:
+        email = raw_email
+        if not email:
+            email = input("Contact email (CrossRef Polite Pool): ") if sys.stdin.isatty() else sys.stdin.readline()
+        email = email.strip()
+        if not is_valid_contact_email(email):
+            raise ValueError(
+                f"Invalid or placeholder contact email '{email}'. Provide a real email address (not example.org)."
+            )
+        cfg["contact_email"] = email
+    path = save_user_config(cfg)
+    cur_key, _ = resolve_openalex_api_key()
+    cur_email, _ = resolve_contact_email()
+    email_ok = bool(cur_email and is_valid_contact_email(cur_email))
+    missing: list[str] = []
+    if not cur_key:
+        missing.append("openalex_api_key")
+    if not email_ok:
+        missing.append("contact_email")
+    return {
+        "ok": True,
+        "action": "setup",
+        "config_path": path.as_posix(),
+        "openalex_key_configured": bool(cur_key),
+        "masked_key": mask_secret(cur_key) if cur_key else "",
+        "contact_email_configured": email_ok,
+        "contact_email": cur_email or "",
+        "ready_for_harvest": not missing,
+        "missing_requirements": missing,
     }
 
 
@@ -1121,6 +1102,38 @@ def _handle_check_openalex(explicit_key: str | None, timeout: int, fixture: dict
     }
 
 
+def _handle_check_pipeline(explicit_key: str | None, explicit_email: str | None,
+                           timeout: int, fixture: dict[str, Any] | None) -> dict[str, Any]:
+    oa_res = _handle_check_openalex(explicit_key, timeout, fixture)
+    email, email_source = resolve_contact_email(explicit_email)
+    email_ok = bool(email and is_valid_contact_email(email))
+    missing: list[str] = []
+    hints: list[dict[str, Any]] = []
+    if not oa_res.get("configured"):
+        missing.append("openalex_api_key")
+        hints.append(_openalex_setup_hint("not_configured"))
+    if not email_ok:
+        missing.append("contact_email")
+        hints.append(_crossref_setup_hint("not_configured" if not email else "invalid_email"))
+    ready = bool(oa_res.get("ok") and email_ok)
+    return {
+        "ok": ready,
+        "ready_for_harvest": ready,
+        "configured": bool(oa_res.get("configured")),
+        "openalex_key_configured": bool(oa_res.get("configured")),
+        "openalex_key_source": oa_res.get("source", "none"),
+        "masked_key": oa_res.get("masked_key", ""),
+        "contact_email_configured": email_ok,
+        "contact_email": email or "",
+        "contact_email_source": email_source,
+        "config_path": oa_res.get("config_path", user_config_path().as_posix()),
+        "rate_limit": oa_res.get("rate_limit"),
+        "missing_requirements": missing,
+        "setup_hints": hints,
+        "openalex": oa_res,
+    }
+
+
 def _fixture_slice(data: Any, idx: int, default: Any) -> Any:
     if isinstance(data, list):
         return data[idx] if idx < len(data) else default
@@ -1128,16 +1141,29 @@ def _fixture_slice(data: Any, idx: int, default: Any) -> Any:
 
 
 def _cmd_harvest(args: argparse.Namespace) -> dict[str, Any]:
-    # Hard unbypassable OpenAlex gate: block before reading fixtures or querying any source.
+    # Combined unbypassable initial gate: require both OpenAlex API key and valid CrossRef contact email.
     key, key_source = resolve_openalex_api_key(args.openalex_api_key)
+    email, email_source = resolve_contact_email(args.contact_email)
+    email_ok = bool(email and is_valid_contact_email(email))
+    missing: list[str] = []
+    hints: list[dict[str, Any]] = []
     if not key:
+        missing.append("openalex_api_key")
+        hints.append(_openalex_setup_hint("not_configured"))
+    if not email_ok:
+        missing.append("contact_email")
+        hints.append(_crossref_setup_hint("not_configured" if not email else "invalid_email"))
+    if missing:
         return {
             "ok": False,
-            "gate_blocked": "openalex_not_configured",
-            "action_required": "prompt_user_for_openalex_key",
-            "openalex_key_configured": False,
+            "gate_blocked": "setup_incomplete",
+            "missing_requirements": missing,
+            "action_required": "prompt_user_for_initial_setup",
+            "openalex_key_configured": bool(key),
             "openalex_key_source": key_source,
-            "setup_hints": [_openalex_setup_hint("not_configured")],
+            "contact_email_configured": email_ok,
+            "contact_email_source": email_source,
+            "setup_hints": hints,
         }
 
     plan = _load_json_arg(args.plan)
@@ -1166,7 +1192,6 @@ def _cmd_harvest(args: argparse.Namespace) -> dict[str, Any]:
     per_source_hits: dict[str, int] = {s: 0 for s in sources}
     queries_run: dict[str, list[str]] = {s: [] for s in sources}
     arxiv_calls = 0
-    dblp_calls = 0
 
     if "arxiv" in sources:
         for idx, spec in enumerate(compiled["arxiv"]):
@@ -1188,32 +1213,6 @@ def _cmd_harvest(args: argparse.Namespace) -> dict[str, Any]:
                 _merge_into_records(records, filtered, catalog)
             except (urllib.error.URLError, TimeoutError, ET.ParseError, OSError, ValueError) as exc:
                 errors[f"arxiv:{spec['tag']}"] = str(exc)
-
-    if "dblp" in sources:
-        for idx, spec in enumerate(compiled["dblp"]):
-            queries_run["dblp"].append(spec["query"])
-            try:
-                if fixture is not None:
-                    if sim_errors.get("dblp_bot_challenge"):
-                        raise _BotChallengeError("DBLP returned an anti-bot HTML challenge instead of JSON")
-                    if sim_errors.get("dblp"):
-                        raise ValueError(str(sim_errors["dblp"]))
-                    raw_payload = _fixture_slice(fixture.get("dblp"), idx, {})
-                    payload = _decode_json_object(raw_payload, source_name="DBLP") if isinstance(raw_payload, str) else raw_payload
-                else:
-                    if dblp_calls > 0:
-                        time.sleep(_DBLP_PAUSE_SECONDS)
-                    payload = _fetch_json_with_429(_build_dblp_url(spec["query"], per_query_limit), args.timeout, source_name="DBLP")
-                    dblp_calls += 1
-                batch = _parse_dblp(payload) if payload else []
-                filtered = [r for r in batch if _in_year_range(r, year_from, year_to)]
-                per_source_hits["dblp"] += len(filtered)
-                _merge_into_records(records, filtered, catalog)
-            except _BotChallengeError as exc:
-                errors["dblp"] = f"{exc}; skipping remaining DBLP queries"
-                break
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
-                errors[f"dblp:{idx}"] = str(exc)
 
     if "openalex" in sources:
         for idx, spec in enumerate(compiled["openalex"]):
@@ -1359,7 +1358,7 @@ def _cmd_resolve(args: argparse.Namespace) -> dict[str, Any]:
 
     for doi in [_normalize_doi(x) for x in _split_csv(args.dois)]:
         try:
-            resolved, _ = _resolve_single_doi(doi, key, args.timeout, fixture)
+            resolved, _ = _resolve_single_doi(doi, key, args.timeout, fixture, contact_email=args.contact_email)
             incoming.extend(resolved)
         except ValueError as exc:
             errors[f"doi:{doi}"] = str(exc)
@@ -1385,7 +1384,8 @@ def _cmd_resolve(args: argparse.Namespace) -> dict[str, Any]:
                     or "arxiv" in (rec.get("sources") or []) or bool(rec.get("eprint"))
                 )
             if should_check:
-                doi_checks.append(_verify_record_doi(rec, key, args.timeout, fixture, catalog))
+                doi_checks.append(_verify_record_doi(rec, key, args.timeout, fixture, catalog,
+                                                     contact_email=args.contact_email))
 
     for rec in records:
         _score_record(rec, facets)
@@ -1474,7 +1474,7 @@ def _cmd_export_bib(args: argparse.Namespace) -> dict[str, Any]:
         changed = False
         for rec in selected:
             if rec.get("doi") and rec.get("doi_verified") != "verified":
-                res = _verify_record_doi(rec, key, args.timeout, fixture, catalog)
+                res = _verify_record_doi(rec, key, args.timeout, fixture, catalog, contact_email=args.contact_email)
                 changed = True
                 if res["status"] == "mismatch":
                     warnings.append(f"{rec['local_id']}: rejected mismatched DOI '{res['doi']}'")
@@ -1562,7 +1562,6 @@ def search(args: argparse.Namespace) -> dict[str, Any]:
     openalex_429_reason: str | None = None
     sim_errors = (fixture or {}).get("errors") or {}
     arxiv_http_calls = 0
-    dblp_http_calls = 0
 
     def add_record(rec: dict[str, Any], apply_year_filter: bool) -> None:
         if apply_year_filter and not _in_year_range(rec, args.year_from, args.year_to):
@@ -1662,29 +1661,6 @@ def search(args: argparse.Namespace) -> dict[str, Any]:
                     errors["openalex"] = str(exc)
                 except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
                     errors["openalex"] = str(exc)
-            elif source == "dblp":
-                try:
-                    if fixture is not None and sim_errors.get("dblp"):
-                        raise ValueError(str(sim_errors["dblp"]))
-                    pages_data = fixture.get("dblp") if fixture is not None else None
-                    for page_idx in range(args.pages):
-                        offset = args.start + page_idx * args.limit
-                        if fixture is not None:
-                            payload = _fixture_slice(pages_data, page_idx, {})
-                        else:
-                            if dblp_http_calls > 0:
-                                time.sleep(_DBLP_PAUSE_SECONDS)
-                            payload = _fetch_json_with_429(
-                                _build_dblp_url(args.query, args.limit, offset), args.timeout, source_name="DBLP",
-                            )
-                            dblp_http_calls += 1
-                        batch = _parse_dblp(payload) if payload else []
-                        for rec in batch[:args.limit]:
-                            add_record(rec, apply_year_filter=True)
-                        if not batch:
-                            break
-                except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
-                    errors["dblp"] = str(exc)
 
     setup_hints: list[dict[str, Any]] = []
     if openalex_used and not key_configured:
@@ -1717,31 +1693,36 @@ def _run_subcommand(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="lit_search.py", description="Script-first literature search pipeline.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_check = sub.add_parser("check", help="Check OpenAlex API key status and remaining daily budget.")
+    p_check = sub.add_parser("check", help="Check OpenAlex API key and CrossRef contact email setup.")
     p_check.add_argument("--openalex-api-key", help="Explicit OpenAlex API key override (never logged).")
+    p_check.add_argument("--contact-email", help="Explicit CrossRef Polite Pool contact email override.")
     p_check.add_argument("--timeout", type=int, default=15)
     p_check.add_argument("--offline-fixture", help="JSON file with canned API payloads (testing).")
 
-    p_setup = sub.add_parser("setup", help="Save OpenAlex API key to local user config outside any repo.")
-    p_setup.add_argument("--openalex-key", nargs="?", const="", default="", metavar="KEY",
-                         help="OpenAlex API key (reads interactively/stdin if omitted).")
+    p_setup = sub.add_parser("setup", help="Save OpenAlex API key and/or CrossRef contact email outside any repo.")
+    p_setup.add_argument("--openalex-key", nargs="?", const="", default=None, metavar="KEY",
+                         help="OpenAlex API key (reads interactively/stdin if value omitted).")
+    p_setup.add_argument("--contact-email", nargs="?", const="", default=None, metavar="EMAIL",
+                         help="Real contact email for CrossRef Polite Pool (not example.org).")
 
-    p_harvest = sub.add_parser("harvest", help="Run multi-source search from a plan JSON (requires OpenAlex key).")
+    p_harvest = sub.add_parser("harvest", help="Run arXiv+OpenAlex search from a plan JSON (requires setup gate).")
     p_harvest.add_argument("--plan", required=True, help="Path to plan JSON, @path, or '-' for stdin.")
     p_harvest.add_argument("--session", help="Explicit session JSON path (defaults to temp dir).")
     p_harvest.add_argument("--top", type=int, default=60, help="Number of compact candidates to print.")
     p_harvest.add_argument("--openalex-api-key", help="Explicit OpenAlex API key override (never logged).")
+    p_harvest.add_argument("--contact-email", help="Explicit CrossRef Polite Pool contact email override.")
     p_harvest.add_argument("--timeout", type=int, default=20)
     p_harvest.add_argument("--offline-fixture", help="JSON file with canned API payloads (testing).")
 
     p_resolve = sub.add_parser("resolve", help="Resolve IDs/DOIs/web records into a session and cross-check DOIs.")
     p_resolve.add_argument("--session", help="Session JSON path (creates a new temp session if omitted).")
     p_resolve.add_argument("--arxiv-ids", help="Comma-separated arXiv IDs.")
-    p_resolve.add_argument("--dois", help="Comma-separated DOIs (OpenAlex then CrossRef fallback).")
+    p_resolve.add_argument("--dois", help="Comma-separated DOIs (OpenAlex then CrossRef Polite Pool fallback).")
     p_resolve.add_argument("--web-records", help="JSON file, @path, or '-' with verified web records.")
     p_resolve.add_argument("--verify-dois", action="store_true", help="Check DOI titles against record titles.")
     p_resolve.add_argument("--verify-ids", help="Optional CSV of local_ids to restrict --verify-dois.")
     p_resolve.add_argument("--openalex-api-key", help="Explicit OpenAlex API key override (never logged).")
+    p_resolve.add_argument("--contact-email", help="Explicit CrossRef Polite Pool contact email override.")
     p_resolve.add_argument("--timeout", type=int, default=20)
     p_resolve.add_argument("--offline-fixture", help="JSON file with canned API payloads (testing).")
 
@@ -1758,6 +1739,7 @@ def _run_subcommand(argv: list[str]) -> int:
     p_export.add_argument("--append", action="store_true")
     p_export.add_argument("--verify-dois", action="store_true", help="Cross-check unverified DOIs before exporting.")
     p_export.add_argument("--openalex-api-key", help="Explicit OpenAlex API key override (never logged).")
+    p_export.add_argument("--contact-email", help="Explicit CrossRef Polite Pool contact email override.")
     p_export.add_argument("--timeout", type=int, default=20)
     p_export.add_argument("--offline-fixture", help="JSON file with canned API payloads (testing).")
 
@@ -1765,9 +1747,9 @@ def _run_subcommand(argv: list[str]) -> int:
     try:
         if args.command == "check":
             fixture = json.loads(Path(args.offline_fixture).read_text(encoding="utf-8")) if args.offline_fixture else None
-            payload = _handle_check_openalex(args.openalex_api_key, args.timeout, fixture)
+            payload = _handle_check_pipeline(args.openalex_api_key, args.contact_email, args.timeout, fixture)
         elif args.command == "setup":
-            payload = _handle_set_openalex_key(args.openalex_key)
+            payload = _handle_setup(args.openalex_key, args.contact_email)
         elif args.command == "harvest":
             payload = _cmd_harvest(args)
         elif args.command == "resolve":
@@ -1798,7 +1780,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Search arXiv/OpenAlex/DBLP APIs; emit provenance BibTeX. "
+            "Search arXiv/OpenAlex APIs (with CrossRef Polite Pool DOI fallback); emit provenance BibTeX. "
             "Pipeline subcommands: check, setup, harvest, resolve, inspect, export-bib."
         )
     )
@@ -1809,7 +1791,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--year-from", type=int, help="Minimum publication year (inclusive).")
     parser.add_argument("--year-to", type=int, help="Maximum publication year (inclusive).")
     parser.add_argument("--pages", type=int, default=1, help="Number of pages to fetch per source.")
-    parser.add_argument("--start", type=int, default=0, help="arXiv/DBLP starting result offset.")
+    parser.add_argument("--start", type=int, default=0, help="arXiv starting result offset.")
     parser.add_argument("--arxiv-field", choices=("all", "title", "abstract", "raw"), default="all")
     parser.add_argument("--arxiv-categories", help="Comma-separated arXiv categories (e.g. cs.SE,cs.AI).")
     parser.add_argument("--arxiv-ids", help="Comma-separated arXiv IDs for exact lookup.")

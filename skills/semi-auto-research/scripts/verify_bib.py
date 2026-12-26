@@ -13,7 +13,15 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import LOCATOR_FIELDS, VALID_PROVENANCE_SOURCES, http_get, read_text, resolve_openalex_api_key, run_cli  # noqa: E402
+from _common import (  # noqa: E402
+    LOCATOR_FIELDS,
+    VALID_PROVENANCE_SOURCES,
+    http_get,
+    read_text,
+    resolve_contact_email,
+    resolve_openalex_api_key,
+    run_cli,
+)
 
 _ENTRY_RE = re.compile(r"@([a-zA-Z]+)\s*\{\s*([^,\s]+)\s*,")
 _PROVENANCE_RE = re.compile(r"verified_via\s*:\s*([a-zA-Z0-9_-]+)", re.IGNORECASE)
@@ -136,7 +144,11 @@ def _fetch_doi_title(doi: str, timeout: int) -> str | None:
             return title.strip()
     except Exception:  # noqa: BLE001 - fall back to CrossRef
         pass
-    data = json.loads(http_get(f"https://api.crossref.org/works/{urllib.parse.quote(doi)}", timeout))
+    cr_url = f"https://api.crossref.org/works/{urllib.parse.quote(doi)}"
+    email, _ = resolve_contact_email()
+    if email:
+        cr_url += f"?mailto={urllib.parse.quote(email, safe='')}"
+    data = json.loads(http_get(cr_url, timeout))
     titles = data.get("message", {}).get("title") or []
     return titles[0] if titles else None
 

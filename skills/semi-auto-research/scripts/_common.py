@@ -55,6 +55,10 @@ CODE_EXTENSIONS = frozenset({
 USER_CONFIG_ENV = "SEMI_AUTO_RESEARCH_CONFIG"
 OPENALEX_API_KEY_ENV = "OPENALEX_API_KEY"
 OPENALEX_SETUP_URL = "https://openalex.org/settings/api"
+CONTACT_EMAIL_ENV = "SEMI_AUTO_RESEARCH_CONTACT_EMAIL"
+CROSSREF_MAILTO_ENV = "CROSSREF_MAILTO"
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_PLACEHOLDER_EMAIL_DOMAINS = frozenset({"example.org", "example.com", "example.net", "test.com", "localhost"})
 VALID_PROVENANCE_SOURCES = frozenset({
     "arxiv", "openalex", "web_search", "doi", "user_provided", "dblp", "crossref",
 })
@@ -170,9 +174,32 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def is_valid_contact_email(value: str) -> bool:
+    email = value.strip().lower()
+    if not _EMAIL_RE.match(email):
+        return False
+    domain = email.rsplit("@", 1)[1]
+    return domain not in _PLACEHOLDER_EMAIL_DOMAINS
+
+
+def resolve_contact_email(explicit: str | None = None) -> tuple[str | None, str]:
+    if explicit and explicit.strip():
+        return explicit.strip(), "cli"
+    for env_name in (CONTACT_EMAIL_ENV, CROSSREF_MAILTO_ENV):
+        env_val = os.environ.get(env_name)
+        if env_val and env_val.strip():
+            return env_val.strip(), "env"
+    cfg_val = load_user_config().get("contact_email")
+    if isinstance(cfg_val, str) and cfg_val.strip():
+        return cfg_val.strip(), "config"
+    return None, "none"
+
+
 def http_get(url: str, timeout: int, accept: str = "application/json",
              headers: dict[str, str] | None = None) -> str:
-    req_headers = {"User-Agent": "SemiAutoResearch/1.0 (mailto:research@example.org)", "Accept": accept}
+    email, _ = resolve_contact_email()
+    user_agent = f"SemiAutoResearch/1.0 (mailto:{email})" if email else "SemiAutoResearch/1.0"
+    req_headers = {"User-Agent": user_agent, "Accept": accept}
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)

@@ -5,7 +5,6 @@
       "canonical": "ICSE",
       "tier": "ccf_a",
       "domain": "se",
-      "dblp_streams": ["conf/icse"],
       "aliases": [
         "ICSE",
         "International Conference on Software Engineering"
@@ -15,7 +14,6 @@
       "canonical": "FSE",
       "tier": "ccf_a",
       "domain": "se",
-      "dblp_streams": ["conf/sigsoft", "journals/pacmse"],
       "aliases": [
         "ESEC/FSE",
         "SIGSOFT FSE",
@@ -23,23 +21,26 @@
         "Foundations of Software Engineering",
         "International Symposium on the Foundations of Software Engineering"
       ],
-      "case_sensitive_aliases": ["FSE", "PACMSE"]
+      "case_sensitive_aliases": [
+        "FSE",
+        "PACMSE"
+      ]
     },
     {
       "canonical": "ASE",
       "tier": "ccf_a",
       "domain": "se",
-      "dblp_streams": ["conf/kbse"],
       "aliases": [
         "Automated Software Engineering"
       ],
-      "case_sensitive_aliases": ["ASE"]
+      "case_sensitive_aliases": [
+        "ASE"
+      ]
     },
     {
       "canonical": "ISSTA",
       "tier": "ccf_a",
       "domain": "se",
-      "dblp_streams": ["conf/issta"],
       "aliases": [
         "ISSTA",
         "International Symposium on Software Testing and Analysis"
@@ -49,7 +50,6 @@
       "canonical": "OOPSLA",
       "tier": "ccf_a",
       "domain": "pl",
-      "dblp_streams": ["conf/oopsla", "journals/pacmpl"],
       "aliases": [
         "OOPSLA",
         "Object-Oriented Programming, Systems, Languages, and Applications"
@@ -59,7 +59,6 @@
       "canonical": "PLDI",
       "tier": "ccf_a",
       "domain": "pl",
-      "dblp_streams": ["conf/pldi"],
       "aliases": [
         "PLDI",
         "Programming Language Design and Implementation"
@@ -69,7 +68,6 @@
       "canonical": "POPL",
       "tier": "ccf_a",
       "domain": "pl",
-      "dblp_streams": ["conf/popl"],
       "aliases": [
         "POPL",
         "Principles of Programming Languages"
@@ -79,19 +77,19 @@
       "canonical": "TSE",
       "tier": "ccf_a",
       "domain": "se",
-      "dblp_streams": ["journals/tse"],
       "aliases": [
         "IEEE TSE",
         "IEEE Transactions on Software Engineering",
         "Transactions on Software Engineering"
       ],
-      "case_sensitive_aliases": ["TSE"]
+      "case_sensitive_aliases": [
+        "TSE"
+      ]
     },
     {
       "canonical": "TOSEM",
       "tier": "ccf_a",
       "domain": "se",
-      "dblp_streams": ["journals/tosem"],
       "aliases": [
         "TOSEM",
         "ACM TOSEM",
@@ -103,7 +101,6 @@
       "canonical": "NeurIPS",
       "tier": "ccf_a",
       "domain": "ai",
-      "dblp_streams": ["conf/nips", "conf/neurips"],
       "aliases": [
         "NeurIPS",
         "NIPS",
@@ -114,7 +111,6 @@
       "canonical": "ICML",
       "tier": "ccf_a",
       "domain": "ai",
-      "dblp_streams": ["conf/icml"],
       "aliases": [
         "ICML",
         "International Conference on Machine Learning"
@@ -124,7 +120,6 @@
       "canonical": "AAAI",
       "tier": "ccf_a",
       "domain": "ai",
-      "dblp_streams": ["conf/aaai"],
       "aliases": [
         "AAAI",
         "AAAI Conference on Artificial Intelligence"
@@ -134,7 +129,6 @@
       "canonical": "IJCAI",
       "tier": "ccf_a",
       "domain": "ai",
-      "dblp_streams": ["conf/ijcai"],
       "aliases": [
         "IJCAI",
         "International Joint Conference on Artificial Intelligence"
@@ -144,17 +138,17 @@
       "canonical": "ACL",
       "tier": "ccf_a",
       "domain": "nlp",
-      "dblp_streams": ["conf/acl"],
       "aliases": [
         "Annual Meeting of the Association for Computational Linguistics"
       ],
-      "case_sensitive_aliases": ["ACL"]
+      "case_sensitive_aliases": [
+        "ACL"
+      ]
     },
     {
       "canonical": "CVPR",
       "tier": "ccf_a",
       "domain": "ai",
-      "dblp_streams": ["conf/cvpr"],
       "aliases": [
         "CVPR",
         "Computer Vision and Pattern Recognition"
@@ -164,7 +158,6 @@
       "canonical": "ICCV",
       "tier": "ccf_a",
       "domain": "ai",
-      "dblp_streams": ["conf/iccv"],
       "aliases": [
         "ICCV",
         "International Conference on Computer Vision"
@@ -174,7 +167,6 @@
       "canonical": "TPAMI",
       "tier": "ccf_a",
       "domain": "ai",
-      "dblp_streams": ["journals/pami"],
       "aliases": [
         "TPAMI",
         "IEEE TPAMI",
@@ -185,7 +177,6 @@
       "canonical": "JMLR",
       "tier": "ccf_a",
       "domain": "ai",
-      "dblp_streams": ["journals/jmlr"],
       "aliases": [
         "JMLR",
         "Journal of Machine Learning Research"
@@ -195,29 +186,30 @@
       "canonical": "AIJ",
       "tier": "ccf_a",
       "domain": "ai",
-      "dblp_streams": ["journals/ai"],
       "aliases": [
         "Artificial Intelligence Journal"
       ],
-      "case_sensitive_aliases": ["AIJ"]
+      "case_sensitive_aliases": [
+        "AIJ"
+      ]
     },
     {
       "canonical": "CCS",
       "tier": "ccf_a",
       "domain": "sec",
-      "dblp_streams": ["conf/ccs"],
       "aliases": [
         "ACM CCS",
         "ACM SIGSAC Conference on Computer and Communications Security",
         "Conference on Computer and Communications Security"
       ],
-      "case_sensitive_aliases": ["CCS"]
+      "case_sensitive_aliases": [
+        "CCS"
+      ]
     },
     {
       "canonical": "USENIX Security",
       "tier": "ccf_a",
       "domain": "sec",
-      "dblp_streams": ["conf/uss"],
       "aliases": [
         "USENIX Security",
         "USENIX Security Symposium"
@@ -227,51 +219,54 @@
       "canonical": "IEEE S&P",
       "tier": "ccf_a",
       "domain": "sec",
-      "dblp_streams": ["conf/sp"],
       "aliases": [
         "IEEE S&P",
         "IEEE Symposium on Security and Privacy"
       ],
-      "case_sensitive_aliases": ["S&P"]
+      "case_sensitive_aliases": [
+        "S&P"
+      ]
     },
     {
       "canonical": "NDSS",
       "tier": "ccf_a",
       "domain": "sec",
-      "dblp_streams": ["conf/ndss"],
       "aliases": [
         "Network and Distributed System Security",
         "Network and Distributed System Security Symposium"
       ],
-      "case_sensitive_aliases": ["NDSS"]
+      "case_sensitive_aliases": [
+        "NDSS"
+      ]
     },
     {
       "canonical": "TIFS",
       "tier": "ccf_a",
       "domain": "sec",
-      "dblp_streams": ["journals/tifs"],
       "aliases": [
         "IEEE TIFS",
         "IEEE Transactions on Information Forensics and Security"
       ],
-      "case_sensitive_aliases": ["TIFS"]
+      "case_sensitive_aliases": [
+        "TIFS"
+      ]
     },
     {
       "canonical": "TDSC",
       "tier": "ccf_a",
       "domain": "sec",
-      "dblp_streams": ["journals/tdsc"],
       "aliases": [
         "IEEE TDSC",
         "IEEE Transactions on Dependable and Secure Computing"
       ],
-      "case_sensitive_aliases": ["TDSC"]
+      "case_sensitive_aliases": [
+        "TDSC"
+      ]
     },
     {
       "canonical": "SOSP",
       "tier": "ccf_a",
       "domain": "sys",
-      "dblp_streams": ["conf/sosp"],
       "aliases": [
         "SOSP",
         "Symposium on Operating Systems Principles"
@@ -281,7 +276,6 @@
       "canonical": "OSDI",
       "tier": "ccf_a",
       "domain": "sys",
-      "dblp_streams": ["conf/osdi"],
       "aliases": [
         "OSDI",
         "Operating Systems Design and Implementation"
@@ -291,7 +285,6 @@
       "canonical": "ASPLOS",
       "tier": "ccf_a",
       "domain": "sys",
-      "dblp_streams": ["conf/asplos"],
       "aliases": [
         "ASPLOS",
         "Architectural Support for Programming Languages and Operating Systems"
@@ -301,18 +294,18 @@
       "canonical": "USENIX ATC",
       "tier": "ccf_a",
       "domain": "sys",
-      "dblp_streams": ["conf/usenix"],
       "aliases": [
         "USENIX ATC",
         "USENIX Annual Technical Conference"
       ],
-      "case_sensitive_aliases": ["ATC"]
+      "case_sensitive_aliases": [
+        "ATC"
+      ]
     },
     {
       "canonical": "EuroSys",
       "tier": "ccf_a",
       "domain": "sys",
-      "dblp_streams": ["conf/eurosys"],
       "aliases": [
         "EuroSys",
         "European Conference on Computer Systems"
@@ -322,18 +315,18 @@
       "canonical": "FAST",
       "tier": "ccf_a",
       "domain": "sys",
-      "dblp_streams": ["conf/fast"],
       "aliases": [
         "USENIX FAST",
         "Conference on File and Storage Technologies"
       ],
-      "case_sensitive_aliases": ["FAST"]
+      "case_sensitive_aliases": [
+        "FAST"
+      ]
     },
     {
       "canonical": "SIGCOMM",
       "tier": "ccf_a",
       "domain": "sys",
-      "dblp_streams": ["conf/sigcomm"],
       "aliases": [
         "SIGCOMM",
         "ACM SIGCOMM"
@@ -343,7 +336,6 @@
       "canonical": "NSDI",
       "tier": "ccf_a",
       "domain": "sys",
-      "dblp_streams": ["conf/nsdi"],
       "aliases": [
         "NSDI",
         "Networked Systems Design and Implementation"
@@ -353,7 +345,6 @@
       "canonical": "SIGMOD",
       "tier": "ccf_a",
       "domain": "db",
-      "dblp_streams": ["conf/sigmod"],
       "aliases": [
         "SIGMOD",
         "ACM SIGMOD"
@@ -363,7 +354,6 @@
       "canonical": "VLDB",
       "tier": "ccf_a",
       "domain": "db",
-      "dblp_streams": ["conf/vldb", "journals/pvldb"],
       "aliases": [
         "VLDB",
         "PVLDB",
@@ -375,7 +365,6 @@
       "canonical": "ICDE",
       "tier": "ccf_a",
       "domain": "db",
-      "dblp_streams": ["conf/icde"],
       "aliases": [
         "ICDE",
         "International Conference on Data Engineering"
@@ -385,7 +374,6 @@
       "canonical": "SIGIR",
       "tier": "ccf_a",
       "domain": "ir",
-      "dblp_streams": ["conf/sigir"],
       "aliases": [
         "SIGIR",
         "ACM SIGIR"
@@ -395,42 +383,45 @@
       "canonical": "KDD",
       "tier": "ccf_a",
       "domain": "ir",
-      "dblp_streams": ["conf/kdd"],
       "aliases": [
         "ACM SIGKDD",
         "Knowledge Discovery and Data Mining"
       ],
-      "case_sensitive_aliases": ["KDD", "SIGKDD"]
+      "case_sensitive_aliases": [
+        "KDD",
+        "SIGKDD"
+      ]
     },
     {
       "canonical": "WWW",
       "tier": "ccf_a",
       "domain": "ir",
-      "dblp_streams": ["conf/www"],
       "aliases": [
         "The Web Conference",
         "ACM Web Conference",
         "International World Wide Web Conference"
       ],
-      "case_sensitive_aliases": ["WWW"]
+      "case_sensitive_aliases": [
+        "WWW"
+      ]
     },
     {
       "canonical": "CHI",
       "tier": "ccf_a",
       "domain": "hci",
-      "dblp_streams": ["conf/chi"],
       "aliases": [
         "ACM CHI",
         "CHI Conference on Human Factors in Computing Systems",
         "Human Factors in Computing Systems"
       ],
-      "case_sensitive_aliases": ["CHI"]
+      "case_sensitive_aliases": [
+        "CHI"
+      ]
     },
     {
       "canonical": "UIST",
       "tier": "ccf_a",
       "domain": "hci",
-      "dblp_streams": ["conf/uist"],
       "aliases": [
         "UIST",
         "ACM UIST",
@@ -441,7 +432,6 @@
       "canonical": "ICLR",
       "tier": "top_ai",
       "domain": "ai",
-      "dblp_streams": ["conf/iclr"],
       "aliases": [
         "ICLR",
         "International Conference on Learning Representations"
@@ -451,7 +441,6 @@
       "canonical": "EMNLP",
       "tier": "top_ai",
       "domain": "nlp",
-      "dblp_streams": ["conf/emnlp"],
       "aliases": [
         "EMNLP",
         "Empirical Methods in Natural Language Processing"
@@ -461,7 +450,6 @@
       "canonical": "COLM",
       "tier": "top_ai",
       "domain": "ai",
-      "dblp_streams": ["conf/colm"],
       "aliases": [
         "COLM",
         "Conference on Language Modeling"
@@ -471,7 +459,6 @@
       "canonical": "TMLR",
       "tier": "top_ai",
       "domain": "ai",
-      "dblp_streams": ["journals/tmlr"],
       "aliases": [
         "TMLR",
         "Transactions on Machine Learning Research"
