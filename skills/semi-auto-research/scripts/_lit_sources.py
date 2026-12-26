@@ -110,7 +110,7 @@ def _load_fixture(path_arg: str | None) -> dict[str, Any] | None:
 
 def _contact_headers(contact_email: str | None = None) -> tuple[str | None, dict[str, str] | None]:
     effective_email, _ = resolve_contact_email(contact_email)
-    headers = {"User-Agent": f"SemiAutoResearch/1.0 (mailto:{effective_email})"} if contact_email else None
+    headers = {"User-Agent": f"SemiAutoResearch/1.0 (mailto:{effective_email})"} if effective_email else None
     return effective_email, headers
 
 

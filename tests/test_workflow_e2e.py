@@ -1722,6 +1722,290 @@ class TestCore(Base):
             else:
                 os.environ[lit_search._SESSION_DIR_ENV] = old_sdir
 
+    def test_lit_search_v4_broad_search_and_ergonomics(self) -> None:
+        import _lit_sources
+        cfg_file = self.tmp / "v4_config.json"
+        session_dir = self.tmp / "v4_sessions"
+        old_cfg = os.environ.get(_common.USER_CONFIG_ENV)
+        old_key = os.environ.pop(_common.OPENALEX_API_KEY_ENV, None)
+        old_email = os.environ.pop(_common.CONTACT_EMAIL_ENV, None)
+        old_mailto = os.environ.pop(_common.CROSSREF_MAILTO_ENV, None)
+        old_sdir = os.environ.get(lit_search._SESSION_DIR_ENV)
+        os.environ[_common.USER_CONFIG_ENV] = str(cfg_file)
+        os.environ[lit_search._SESSION_DIR_ENV] = str(session_dir)
+        _common._USER_CONFIG_CACHE = None
+        try:
+            # 1. load_user_config cache, save invalidation, unlink invalidation, and _contact_headers fix
+            self.assertEqual(_common.load_user_config(), {})
+            _common.save_user_config({"contact_email": "alice@univ.edu", "openalex_api_key": "oa_v4_secret_1234"})
+            orig_load_json = _common.load_json
+            load_calls = 0
+
+            def counting_load(path: Path) -> object:
+                nonlocal load_calls
+                load_calls += 1
+                return orig_load_json(path)
+
+            _common.load_json = counting_load
+            try:
+                self.assertEqual(_common.load_user_config()["contact_email"], "alice@univ.edu")
+                self.assertEqual(_common.load_user_config()["contact_email"], "alice@univ.edu")
+                self.assertEqual(load_calls, 1)
+                _common.save_user_config({"contact_email": "bob@univ.edu", "openalex_api_key": "oa_v4_secret_1234"})
+                self.assertEqual(_common.load_user_config()["contact_email"], "bob@univ.edu")
+                self.assertEqual(load_calls, 2)
+            finally:
+                _common.load_json = orig_load_json
+
+            eff_email, headers = _lit_sources._contact_headers()
+            self.assertEqual(eff_email, "bob@univ.edu")
+            self.assertIsNotNone(headers)
+            self.assertIn("mailto:bob@univ.edu", headers["User-Agent"])
+
+            cfg_file.unlink()
+            self.assertEqual(_common.load_user_config(), {})
+            _common.save_user_config({"contact_email": "researcher@university.edu", "openalex_api_key": "oa_v4_secret_1234"})
+
+            # 2. harvest --append requires --session
+            plan1 = json.dumps({
+                "topic": "v4-broad",
+                "facets": {"target": ["skill"], "actions": ["repair"]},
+                "year_from": 2026, "year_to": 2026,
+                "per_query_limit": 10,
+            })
+            rc_err, _, err_out = run("lit_search.py", "harvest", "--plan", "-", "--append")
+            self.assertNotEqual(rc_err, 0, err_out)
+            proc_missing_sess = subprocess.run(
+                [sys.executable, str(SCRIPTS / "lit_search.py"), "harvest", "--plan", "-", "--append"],
+                input=plan1, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertNotEqual(proc_missing_sess.returncode, 0)
+            self.assertIn("--append requires --session", proc_missing_sess.stdout)
+
+            # 3. Pass 1 harvest --append on a nonexistent session creates it; Pass 2 merges & preserves local_ids/scores
+            fx1 = self.tmp / "v4_fx1.json"
+            write(fx1, json.dumps({
+                "arxiv": [
+                    '<?xml version="1.0"?>'
+                    '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">'
+                    "<entry>"
+                    "<id>http://arxiv.org/abs/2605.00001v1</id>"
+                    "<published>2026-05-01T00:00:00Z</published>"
+                    "<title>Skill Repair Alpha</title>"
+                    "<summary>One two three four five six seven eight nine ten eleven twelve alpha summary.</summary>"
+                    "<arxiv:doi>10.1145/bad-alpha</arxiv:doi>"
+                    "<author><name>Alice One</name></author>"
+                    "</entry>"
+                    "<entry>"
+                    "<id>http://arxiv.org/abs/2605.00002v1</id>"
+                    "<published>2026-05-02T00:00:00Z</published>"
+                    "<title>Skill Repair Beta</title>"
+                    "<summary>Beta abstract text for testing brief list output.</summary>"
+                    "<arxiv:doi>10.1145/bad-beta</arxiv:doi>"
+                    "<author><name>Bob Two</name></author>"
+                    "</entry>"
+                    "</feed>"
+                ],
+                "openalex": [{"results": []}],
+            }))
+            sess_path = session_dir / "v4_merged.json"
+            proc1 = subprocess.run(
+                [sys.executable, str(SCRIPTS / "lit_search.py"), "harvest", "--plan", "-",
+                 "--session", str(sess_path), "--append", "--format", "tsv", "--offline-fixture", str(fx1)],
+                input=plan1, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc1.returncode, 0, proc1.stdout + proc1.stderr)
+            self.assertIn("total_candidates: 2", proc1.stdout)
+            self.assertIn("added: 2 | updated: 0", proc1.stdout)
+
+            data1 = json.loads(sess_path.read_text(encoding="utf-8"))
+            ids1 = {r["title"]: (r["local_id"], r["score"]) for r in data1["records"]}
+            alpha_id, alpha_score = ids1["Skill Repair Alpha"]
+            beta_id, beta_score = ids1["Skill Repair Beta"]
+            self.assertEqual({alpha_id, beta_id}, {"P001", "P002"})
+
+            fx2 = self.tmp / "v4_fx2.json"
+            write(fx2, json.dumps({
+                "arxiv": [
+                    '<?xml version="1.0"?>'
+                    '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">'
+                    "<entry>"
+                    "<id>http://arxiv.org/abs/2605.00001v1</id>"
+                    "<published>2026-05-01T00:00:00Z</published>"
+                    "<title>Skill Repair Alpha</title>"
+                    "<summary>One two three four five six seven eight nine ten eleven twelve alpha summary.</summary>"
+                    "<arxiv:doi>10.1145/bad-alpha</arxiv:doi>"
+                    "<author><name>Alice One</name></author>"
+                    "</entry>"
+                    "<entry>"
+                    "<id>http://arxiv.org/abs/2606.00003v1</id>"
+                    "<published>2026-06-03T00:00:00Z</published>"
+                    "<title>Agent Evolution Gamma</title>"
+                    "<summary>Gamma abstract about continual skill evolution.</summary>"
+                    "<author><name>Carol Three</name></author>"
+                    "</entry>"
+                    "</feed>"
+                ],
+                "openalex": [{"results": [
+                    {
+                        "id": "https://openalex.org/W_ART",
+                        "display_name": "Replication package of Gamma",
+                        "publication_year": 2026,
+                        "publication_date": "2026-06-04",
+                        "doi": "https://doi.org/10.5281/zenodo.123456",
+                        "type": "dataset",
+                        "primary_location": {"source": {"display_name": "Zenodo", "type": "repository"}},
+                        "authorships": [],
+                    },
+                ]}],
+                "dois": {
+                    "10.1145/bad-alpha": {
+                        "id": "https://openalex.org/W_WRONG_A",
+                        "display_name": "Unrelated Biology Paper Alpha",
+                        "publication_year": 2026,
+                        "publication_date": "2026-01-01",
+                        "doi": "https://doi.org/10.1145/bad-alpha",
+                        "type": "article",
+                        "authorships": [{"author": {"display_name": "Other A"}}],
+                    },
+                    "10.1145/bad-beta": {
+                        "id": "https://openalex.org/W_WRONG_B",
+                        "display_name": "Unrelated Chemistry Paper Beta",
+                        "publication_year": 2026,
+                        "publication_date": "2026-01-01",
+                        "doi": "https://doi.org/10.1145/bad-beta",
+                        "type": "article",
+                        "authorships": [{"author": {"display_name": "Other B"}}],
+                    },
+                },
+            }))
+            plan2 = json.dumps({
+                "topic": "v4-pass2",
+                "facets": {"target": ["evolution"], "actions": ["gamma"]},
+                "year_from": 2026, "year_to": 2026,
+                "per_query_limit": 10,
+            })
+            h2_out = self.tmp / "harvest2.tsv"
+            proc2 = subprocess.run(
+                [sys.executable, str(SCRIPTS / "lit_search.py"), "harvest", "--plan", "-",
+                 "--session", str(sess_path), "--append", "--format", "tsv",
+                 "--out", str(h2_out), "--offline-fixture", str(fx2)],
+                input=plan2, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            h2_meta = json.loads(proc2.stdout)
+            self.assertEqual((h2_meta["total_candidates"], h2_meta["added_count"], h2_meta["updated_count"]), (3, 1, 0))
+            self.assertIn("added: 1 | updated: 0", h2_out.read_text(encoding="utf-8"))
+
+            data2 = json.loads(sess_path.read_text(encoding="utf-8"))
+            self.assertEqual(data2["topic"], "v4-broad")
+            ids2 = {r["title"]: (r["local_id"], r["score"]) for r in data2["records"]}
+            self.assertEqual(ids2["Skill Repair Alpha"], (alpha_id, alpha_score))
+            self.assertEqual(ids2["Skill Repair Beta"], (beta_id, beta_score))
+            self.assertEqual(ids2["Agent Evolution Gamma"][0], "P003")
+
+            # 4. list --exclude-ids (case-insensitive) and --format brief (stdout and --out)
+            rc_br, _, br_out = run(
+                "lit_search.py", "list", "--session", sess_path,
+                "--exclude-ids", alpha_id.lower(), "--format", "brief", "--max-abstract-chars", "30",
+            )
+            self.assertEqual(rc_br, 0, br_out)
+            self.assertIn("# matched: 2/3 | offset: 0 | returned: 2", br_out)
+            self.assertNotIn("Skill Repair Alpha", br_out)
+            self.assertIn("Skill Repair Beta", br_out)
+            self.assertIn("Agent Evolution Gamma", br_out)
+            self.assertIn("...", br_out)
+
+            br_file = self.tmp / "list_brief.md"
+            br_meta = self.ok(
+                "lit_search.py", "list", "--session", sess_path,
+                "--exclude-ids", f"{beta_id},P003", "--format", "brief", "--out", br_file,
+            )
+            self.assertTrue(br_meta["written"])
+            self.assertEqual(br_meta["format"], "brief")
+            self.assertEqual(br_meta["returned_count"], 1)
+            self.assertIn("Skill Repair Alpha", br_file.read_text(encoding="utf-8"))
+
+            # 5. resolve --compact scopes warnings & reports other_warnings_count + timing_breakdown
+            # First trigger mismatch warnings on both alpha and beta
+            self.ok("lit_search.py", "resolve", "--session", sess_path,
+                    "--verify-ids", f"{alpha_id},{beta_id}", "--offline-fixture", str(fx2))
+            # Compact check scoped only to alpha_id hides beta_id warning
+            res_compact = self.ok(
+                "lit_search.py", "resolve", "--session", sess_path,
+                "--enrich-ids", alpha_id, "--verify-ids", alpha_id, "--compact",
+                "--offline-fixture", str(fx2),
+            )
+            self.assertEqual([w["local_id"] for w in res_compact["warnings"]], [alpha_id])
+            self.assertEqual(res_compact["other_warnings_count"], 1)
+            self.assertIn("enrich", res_compact["timing_breakdown"])
+            self.assertIn("verify", res_compact["timing_breakdown"])
+            self.assertIn("total", res_compact["timing_breakdown"])
+            self.assertEqual(res_compact["timing_seconds"], res_compact["timing_breakdown"]["total"])
+
+            # Non-compact still returns all warnings in session
+            res_full = self.ok(
+                "lit_search.py", "resolve", "--session", sess_path,
+                "--verify-ids", alpha_id, "--offline-fixture", str(fx2),
+            )
+            self.assertEqual({w["local_id"] for w in res_full["warnings"]}, {alpha_id, beta_id})
+            self.assertNotIn("other_warnings_count", res_full)
+
+            # 6. Inclusive local_id range expansion (P001-P002, p1-p2, descending error, inspect, resolve)
+            rc_rng, _, rng_out = run(
+                "lit_search.py", "list", "--session", sess_path,
+                "--exclude-ids", "P001-P002", "--format", "brief",
+            )
+            self.assertEqual(rc_rng, 0, rng_out)
+            self.assertIn("Agent Evolution Gamma", rng_out)
+            self.assertNotIn("Skill Repair Alpha", rng_out)
+            self.assertNotIn("Skill Repair Beta", rng_out)
+
+            rc_rng_low, _, rng_low_out = run(
+                "lit_search.py", "list", "--session", sess_path,
+                "--exclude-ids", "p1-p2", "--format", "brief",
+            )
+            self.assertEqual(rc_rng_low, 0, rng_low_out)
+            self.assertIn("# matched: 1/3", rng_low_out)
+            self.assertIn("Agent Evolution Gamma", rng_low_out)
+
+            self.fail(
+                "lit_search.py", "list", "--session", sess_path,
+                "--exclude-ids", "P005-P001", "--format", "brief",
+                contains="descending",
+            )
+
+            rc_ins_rng, _, ins_rng_out = run(
+                "lit_search.py", "inspect", "--session", sess_path,
+                "--ids", "P001-P002", "--format", "brief",
+            )
+            self.assertEqual(rc_ins_rng, 0, ins_rng_out)
+            self.assertIn("Skill Repair Alpha", ins_rng_out)
+            self.assertIn("Skill Repair Beta", ins_rng_out)
+            self.assertNotIn("Agent Evolution Gamma", ins_rng_out)
+
+            res_rng = self.ok(
+                "lit_search.py", "resolve", "--session", sess_path,
+                "--verify-ids", "P001-P002", "--compact", "--offline-fixture", str(fx2),
+            )
+            self.assertEqual({w["local_id"] for w in res_rng["warnings"]}, {"P001", "P002"})
+        finally:
+            _common._USER_CONFIG_CACHE = None
+            if old_cfg is None:
+                os.environ.pop(_common.USER_CONFIG_ENV, None)
+            else:
+                os.environ[_common.USER_CONFIG_ENV] = old_cfg
+            if old_key is not None:
+                os.environ[_common.OPENALEX_API_KEY_ENV] = old_key
+            if old_email is not None:
+                os.environ[_common.CONTACT_EMAIL_ENV] = old_email
+            if old_mailto is not None:
+                os.environ[_common.CROSSREF_MAILTO_ENV] = old_mailto
+            if old_sdir is None:
+                os.environ.pop(lit_search._SESSION_DIR_ENV, None)
+            else:
+                os.environ[lit_search._SESSION_DIR_ENV] = old_sdir
+
 
 class TestGatesAndRuns(Base):
     def test_gate_chain_approval_notes_and_locks(self) -> None:

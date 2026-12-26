@@ -21,9 +21,10 @@ software engineering. The skill lives in [`skills/semi-auto-research/`](skills/s
   fallback/enrichment, and targeted harness web search—gated by mandatory local setup of both a free OpenAlex API key
   (`OPENALEX_API_KEY`) and a real contact email (`SEMI_AUTO_RESEARCH_CONTACT_EMAIL`) via `lit_search.py setup --check`,
   with built-in CCF-A/top-AI venue tagging (`assets/venues.json` + DOI inference + arXiv track refinement),
-  repository/artifact filtering, `--title-only`/`--keyword-fields`/`--exclude-keyword`/host/preprint `list` filters,
+  repository/artifact filtering, multi-round `harvest --append` merging,
+  `--title-only`/`--keyword-fields`/`--exclude-keyword`/`--exclude-ids`/host/preprint `list` filters with `--format tsv|brief|json`,
   compact TSV views with `extra_ccf_a_beyond_top`, implicit `--enrich-ids`/`--verify-ids` and smart `official_trusted`
-  DOI verification (`--force-verify`), `--compact` summaries, `resolve --inspect-out`, `--out` on `harvest`/`list`/`inspect`,
+  DOI verification (`--force-verify`), scoped `--compact` summaries and warnings, `resolve --inspect-out`, `--out` on `harvest`/`list`/`inspect`,
   temp-directory sessions, and DOI-title mismatch detection. All citations need provenance and a locator
   (re-verified online concurrently via OpenAlex/CrossRef/arXiv), and paper numbers come from registered runs through
   generated LaTeX macros.

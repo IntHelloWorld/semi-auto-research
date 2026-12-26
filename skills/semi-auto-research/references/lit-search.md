@@ -31,13 +31,21 @@ or web search) and ask the user to:
 1. **Gate check**: `lit_search.py check` (compact output with `ready_for_harvest` and remaining OpenAlex budget).
 2. **Harvest**: pipe a Plan JSON via stdin (`--plan -`) with `--format tsv` (on Windows PowerShell use single-quoted
    here-strings `@' ... '@ | python ...`). `harvest` runs arXiv (default cap 3, single-year `relevance` sort) and
-   OpenAlex (default cap 6, `select=` field projection, up to 2 concurrent requests) in parallel, filters repository
+   OpenAlex (default cap 6, `select=` field projection, up to 4 concurrent requests) in parallel, filters repository
    artifacts, runs concurrent bi-directional auto-enrichment (batched arXiv `id_list` for OpenAlex-only hits +
    batched OpenAlex DOI lookup for arXiv-only hits), tags venues (including arXiv `comment` track refinement),
    saves `session.json`, and prints compact TSV (`id`, `date`, `tier`, `venue`, `cites`, `score`, `eprint`, `doi`,
-   `title`, `warnings`; plus `extra_ccf_a_beyond_top` in the header when CCF-A rows fall beyond `--top 50`).
-3. **Slice & targeted supplement**: use `list --session <S> --tier ... --title-only --keyword-any ... --exclude-keyword ... --exclude-non-arxiv-preprints --format tsv`
-   (or `--out <file>`) to slice without truncating stdout. **Inspect `harvest` results and tier counts first**;
+   `title`, `warnings`; plus `extra_ccf_a_beyond_top` in the header when CCF-A rows fall beyond `--top 50`). For
+   multi-round broad searches (additional sub-topics or year ranges), pass `--session <S> --append` to merge and
+   deduplicate into the same session while preserving existing `local_id`s.
+3. **Slice & targeted supplement (zero-overlap browsing)**: use `list --session <S> --tier ... --title-only --keyword-any ... --exclude-keyword ... --exclude-ids ... --exclude-non-arxiv-preprints --format tsv|brief`
+   (or `--out <file>`) to slice without truncating stdout; `--format brief` prints 3-line abstract previews in one
+   step, and `--exclude-ids` accepts inclusive ranges (e.g., `P001-P080,P087`) so you never re-read earlier batches.
+   - For broad sequential screening, paginate with `--offset` / `--limit` and `--format brief` (mutually exclusive, zero overlap).
+   - Avoid firing multiple overlapping keyword slices over the same full pool; combine tail topics into one `--keyword-any`
+     union query with `--exclude-ids P001-P080` (or `--exclude-ids P001-P<prev_max>` after `harvest --append` to view only newly added papers).
+   - Inspect `extra_ccf_a_beyond_top` IDs from the `harvest` header directly via `inspect --ids ... --format brief` instead of opening another full-corpus slice.
+   **Inspect `harvest` results and tier counts first**;
    only run 0–2 targeted harness web searches if genuine blind spots remain (e.g., freshly accepted CCF-A programs
    or OpenReview notices not yet indexed). Avoid firing broad web searches while `harvest` is running.
 4. **Resolve, inspect, export**:
@@ -86,7 +94,9 @@ Key limits and latency trade-offs:
 - `extra_queries`: supports explicit uppercase `AND`/`OR`/`ANDNOT`, parentheses, and quoted phrases on arXiv as well
   as plain keyword phrases. **Recall tip**: alongside exact phrase facets, include at least **1 broad non-phrase
   `extra_query`** (e.g., `agent AND skill AND (evolution OR repair OR localization)`) to catch works using variant
-  terminology such as `SkillBank` or `skill-augmented`.
+  terminology such as `SkillBank` or `skill-augmented`. **Ordering tip**: list `extra_queries` from broadest to
+  narrowest so `max_arxiv_queries` (default `3`) runs the broadest queries on serial arXiv while `max_openalex_queries`
+  (default `6`) runs all finer-grained angles concurrently on OpenAlex.
 - `max_arxiv_queries` / `max_openalex_queries`: decoupled defaults are **`3`** for arXiv (serial, 3.1s polite pause)
   and **`6`** for OpenAlex (concurrent, `select=` projection). `max_queries_per_source` still works as a shared
   fallback override if explicitly provided. Dropped extras are reported in `stats.dropped_queries` (and in the TSV
@@ -102,7 +112,8 @@ Key limits and latency trade-offs:
   for arXiv-only hits). Disable individually with `--no-auto-enrich-arxiv` / `--no-auto-enrich-openalex`.
 - `sources`: defaults to `["arxiv", "openalex"]`. `exclude_artifacts`: defaults to `true` (drops Zenodo/Figshare
   replication packages, datasets, software artifacts, and anonymous-only repo records).
-- `per_query_limit`: defaults to `25`.
+- `per_query_limit`: defaults to `25`. For broad searches, prefer raising `per_query_limit` (e.g., `50–80`) before
+  increasing `max_arxiv_queries`, since one larger arXiv page avoids repeated 3.1s polite rate-limit pauses.
 
 ## Built-in Venue Tiers (`assets/venues.json`)
 
@@ -129,8 +140,8 @@ is already shown; `arXiv preprint` is shortened to `arXiv`.
 | :--- | :--- |
 | `check` | `[--openalex-api-key K] [--contact-email E] [--timeout S]` (read-only compact gate check) |
 | `setup` | `[--openalex-key K] [--contact-email E] [--check]` (writes outside repo) |
-| `harvest` | `--plan <file\|@path\|-> [--session S] [--top 50] [--format json\|tsv] [--out <file>] [--no-auto-enrich-arxiv] [--no-auto-enrich-openalex] [--timeout 20]` |
-| `list` | `--session S [--tier ccf_a,top_ai] [--status accepted_main,preprint] [--min-score F] [--year-from Y] [--year-to Y] [--venue-year-from Y] [--venue-year-to Y] [--keyword SUBSTR] [--keyword-any A,B,C] [--keyword-fields title,abstract,comment,venue] [--title-only] [--exclude-keyword X,Y] [--has-eprint] [--exclude-hosts zenodo,chemrxiv] [--exclude-non-arxiv-preprints] [--include-artifacts] [--sort-by score\|date\|citations] [--offset 0] [--limit 50] [--format json\|tsv] [--out <file>]` |
+| `harvest` | `--plan <file\|@path\|-> [--session S] [--append] [--top 50] [--format json\|tsv] [--out <file>] [--no-auto-enrich-arxiv] [--no-auto-enrich-openalex] [--timeout 20]` |
+| `list` | `--session S [--tier ccf_a,top_ai] [--status accepted_main,preprint] [--min-score F] [--year-from Y] [--year-to Y] [--venue-year-from Y] [--venue-year-to Y] [--keyword SUBSTR] [--keyword-any A,B,C] [--keyword-fields title,abstract,comment,venue] [--title-only] [--exclude-keyword X,Y] [--exclude-ids P001-P080,P087] [--has-eprint] [--exclude-hosts zenodo,chemrxiv] [--exclude-non-arxiv-preprints] [--include-artifacts] [--sort-by score\|date\|citations] [--offset 0] [--limit 50] [--max-abstract-chars 0] [--format json\|tsv\|brief] [--out <file>]` |
 | `resolve` | `[--session S] [--arxiv-ids ID1,ID2] [--dois D1,D2] [--web-records <json\|@path\|->] [--enrich] [--enrich-all] [--enrich-ids P001,...] [--verify-dois] [--verify-ids P001,...] [--force-verify] [--compact] [--inspect-ids P001,...] [--inspect-format json\|markdown\|brief] [--inspect-out <file>] [--max-abstract-chars 0]` |
 | `inspect` | `--session S [--ids P001,...] [--top N] [--fields f1,f2] [--max-abstract-chars 0] [--format json\|markdown\|brief] [--out <file>]` |
 | `export-bib` | `--session S --ids P001,... --out-bib <bib> [--append] [--verify-dois] [--force-verify]` |
@@ -144,8 +155,9 @@ Key scoping & compactness rules:
   `doi_conflict` warning are auto-accepted as `official_trusted` without redundant HTTP checks (self-arXiv DOIs on
   dual-source records are likewise skipped as `arxiv_self_doi`). Non-arXiv publisher DOIs are never overwritten by
   `10.48550/arxiv.*`. Pass `--force-verify` to force re-checking via HTTP.
-- `resolve --compact`: always returns `enriched_count` and `doi_checks_summary`, keeps only `mismatch`/`error` rows
-  in `doi_checks`, and omits `enriched_ids` if more than 20 IDs were enriched.
+- `resolve --compact`: always returns `enriched_count`, `doi_checks_summary`, and `timing_breakdown` (`enrich`/`verify`/`total`),
+  keeps only `mismatch`/`error` rows in `doi_checks`, omits `enriched_ids` if more than 20 IDs were enriched, and
+  scopes `warnings` to target/added/updated IDs (reporting omitted session warnings in `other_warnings_count`).
 - `resolve --inspect-out <file>`: writes formatted `markdown`/`brief`/`json` details atomically for `--inspect-ids`
   (falling back to `--verify-ids`, then `--enrich-ids`, then added/updated IDs) and attaches an `inspect` summary.
 - `resolve --web-records`: only for papers verified directly on official venue/publisher pages not yet indexed by

@@ -232,20 +232,36 @@ def user_config_path() -> Path:
     return Path.home() / ".config" / "semi-auto-research" / "config.json"
 
 
+_USER_CONFIG_CACHE: tuple[str, int, int, dict[str, Any]] | None = None
+
+
 def load_user_config() -> dict[str, Any]:
+    global _USER_CONFIG_CACHE
     path = user_config_path()
-    if not path.is_file():
+    try:
+        st = path.stat()
+    except OSError:
+        _USER_CONFIG_CACHE = None
         return {}
+    cache_key = (str(path), st.st_mtime_ns, st.st_size)
+    if _USER_CONFIG_CACHE is not None and _USER_CONFIG_CACHE[:3] == cache_key:
+        return dict(_USER_CONFIG_CACHE[3])
     try:
         data = load_json(path)
     except (OSError, json.JSONDecodeError):
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    _USER_CONFIG_CACHE = (*cache_key, dict(data))
+    return dict(data)
 
 
 def save_user_config(data: dict[str, Any]) -> Path:
+    global _USER_CONFIG_CACHE
     path = user_config_path()
+    _USER_CONFIG_CACHE = None
     write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    _USER_CONFIG_CACHE = None
     try:
         os.chmod(path, 0o600)
     except OSError:

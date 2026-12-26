@@ -711,6 +711,32 @@ _KEYWORD_FIELD_MAP = {
     "venue": "canonical_venue",
 }
 _DEFAULT_KEYWORD_KEYS = ("title", "summary", "comment", "canonical_venue")
+_ID_RANGE_RE = re.compile(r"^P(\d+)\s*-\s*P?(\d+)$", re.IGNORECASE)
+_MAX_ID_RANGE_SPAN = 5000
+
+
+def _expand_id_specs(raw: str | None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in _split_csv(raw):
+        m = _ID_RANGE_RE.match(token)
+        if m:
+            lo, hi = int(m.group(1)), int(m.group(2))
+            if lo > hi:
+                raise ValueError(f"Invalid descending ID range: '{token}'")
+            if hi - lo > _MAX_ID_RANGE_SPAN:
+                raise ValueError(f"ID range '{token}' exceeds maximum span {_MAX_ID_RANGE_SPAN}")
+            for n in range(lo, hi + 1):
+                lid = f"P{n:03d}"
+                if lid not in seen:
+                    seen.add(lid)
+                    out.append(lid)
+        else:
+            key = token.upper() if re.match(r"^P\d+$", token, re.IGNORECASE) else token
+            if key not in seen:
+                seen.add(key)
+                out.append(key)
+    return out
 
 
 def _resolve_keyword_keys(keyword_fields: str | None) -> tuple[str, ...]:
@@ -734,6 +760,7 @@ def _filter_records(records: list[dict[str, Any]], tier: str | None = None, stat
                     venue_year_from: int | None = None, venue_year_to: int | None = None,
                     keyword: str | None = None, keyword_any: str | None = None,
                     keyword_fields: str | None = None, exclude_keyword: str | None = None,
+                    exclude_ids: str | None = None,
                     has_eprint: bool = False, exclude_hosts: str | None = None,
                     exclude_non_arxiv_preprints: bool = False,
                     exclude_artifacts: bool = True, sort_by: str = "score") -> list[dict[str, Any]]:
@@ -744,6 +771,7 @@ def _filter_records(records: list[dict[str, Any]], tier: str | None = None, stat
     kw_keys = _resolve_keyword_keys(keyword_fields)
     ex_kw = [k.strip().lower() for k in _split_csv(exclude_keyword) if k.strip()]
     ex_kw_keys = kw_keys if (keyword_fields and keyword_fields.strip()) else ("title", "summary")
+    ex_ids = {x.upper() for x in _expand_id_specs(exclude_ids)}
     ex_hosts = [h.strip().lower() for h in _split_csv(exclude_hosts) if h.strip()]
     out: list[dict[str, Any]] = []
     for rec in records:
@@ -751,6 +779,8 @@ def _filter_records(records: list[dict[str, Any]], tier: str | None = None, stat
         r_status = str(rec.get("venue_status") or "preprint").lower()
         r_eprint = str(rec.get("eprint") or "").strip()
         if exclude_artifacts and r_status == "artifact":
+            continue
+        if ex_ids and str(rec.get("local_id") or "").upper() in ex_ids:
             continue
         if has_eprint and not r_eprint:
             continue
@@ -804,7 +834,7 @@ def _filter_records(records: list[dict[str, Any]], tier: str | None = None, stat
 
 def _select_records(records: list[dict[str, Any]], ids_csv: str | None, top_n: int | None) -> tuple[list[dict[str, Any]], list[str]]:
     if ids_csv:
-        wanted = _split_csv(ids_csv)
+        wanted = _expand_id_specs(ids_csv)
         by_id = {r.get("local_id"): r for r in records}
         return [by_id[i] for i in wanted if i in by_id], [i for i in wanted if i not in by_id]
     ordered = sorted(records, key=lambda r: (r.get("score", 0.0), r.get("published") or ""), reverse=True)
