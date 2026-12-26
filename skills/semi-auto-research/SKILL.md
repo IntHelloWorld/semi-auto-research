@@ -28,6 +28,9 @@ description: >-
 6. **English codebase.** Code, paths, identifiers, logs, and commits are English. Talk to the user in their
    language; narrative docs follow `languages.docs`, the paper follows `languages.paper`.
 7. **Local first.** Use [remote-execution.md](references/remote-execution.md) only when the user asks.
+8. **OpenAlex gate before literature search.** Any literature search (Stage 01 or standalone) MUST begin with
+   `lit_search.py check`. If OpenAlex is not configured, halt immediately and ask the user to set a free API key
+   before running any search (never bypass via arXiv-only or web search first).
 
 ## Start or Resume
 
@@ -58,7 +61,7 @@ description: >-
 | `status.py` | Dashboard and recommended next action. |
 | `init_repo.py` | Scaffold a repository (never overwrites existing files). |
 | `new_version.py` | Pass a gate (`--approve-current`) or create the next version (`--reason` when superseding). |
-| `lit_search.py` | arXiv + OpenAlex API search, exact ID/DOI lookup, and guided OpenAlex API key setup (`--out-bib … --append` deduplicates). |
+| `lit_search.py` | Script-first literature pipeline (`check`, `setup`, `harvest`, `resolve`, `inspect`, `export-bib`) defaulting to arXiv + OpenAlex (with CrossRef DOI fallback and opt-in DBLP), CCF-A/top-AI tagging, DOI mismatch checks, temp sessions, and an unbypassable OpenAlex gate (legacy flags preserved). |
 | `verify_bib.py` | BibTeX syntax, duplicates, provenance, locators; `--online` re-checks titles via DOI/arXiv. |
 | `register_run.py` | Record a run, auto-evaluate circuit breakers, hash artifacts, enforce retry/dirty/freeze rules. |
 | `validate_contract.py` | Stage contracts, approval locks, citations, traceability, macro freshness. |

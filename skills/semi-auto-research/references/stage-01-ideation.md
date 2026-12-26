@@ -4,31 +4,59 @@
 `docs/ideation/vX/literature.bib`. **Exit**: Gate 1.
 
 1. **Scope.** Pin down the CS/SE subfield, target venue style, compute/data constraints, and `languages.docs`.
-2. **Search literature (three-source workflow).**
-   - **arXiv API** (direct, no key required): search recent preprints, filter by category/year, inspect `summary` and
-     `comment` (acceptance notices), or fetch exact IDs. For recent work, combine `--sort-by date` with `--year-from`.
-     ```
-     lit_search.py --query "<keywords>" --sources arxiv --arxiv-field title --arxiv-categories cs.SE,cs.AI --year-from 2026 --sort-by date --limit 20 --pages 2 --out-bib <repo>/docs/ideation/vX/literature.bib --append
-     ```
-   - **OpenAlex API** (direct, peer-reviewed venues, citation counts, abstracts, and free DOI lookups):
-     ```
-     lit_search.py --query "<keywords>" --sources openalex --openalex-field title_and_abstract --year-from 2026 --sort-by citations --limit 15 --out-bib <repo>/docs/ideation/vX/literature.bib --append
-     ```
-     Run `lit_search.py --check-openalex` before broad OpenAlex searches (or whenever `setup_hints` reports
-     `needs_api_key: true` / anonymous HTTP 429). If unconfigured, **prompt the user** with clear setup instructions:
+2. **Search literature (script-first subcommand pipeline).**
+   Use `lit_search.py` subcommands so the script owns query compilation, multi-source merging, rate limiting,
+   venue classification, session storage (in a temp directory outside the repo), and DOI cross-checking.
+   - **Step 2.1 — OpenAlex hard gate (mandatory).** Run `lit_search.py check` before any search (Stage 01 or
+     standalone). If it exits non-zero or reports `needs_api_key: true`, **stop immediately** and prompt the user:
      create a free instant key at `https://openalex.org/settings/api` ($1/day free budget, 30 req/s), then either
-     (a) share the key so you can save it locally via `lit_search.py --set-openalex-key <KEY>`
-     (`~/.config/semi-auto-research/config.json`, never inside the repo), or (b) have the user set `OPENALEX_API_KEY`
-     or run `lit_search.py --set-openalex-key` in their terminal.
-   - **Harness Web Search** (e.g., `search_web` / WebSearch): complement both APIs for freshly accepted CCF-A/venue
-     programs, OpenReview, ACL Anthology, and exploratory discovery.
-   - **Close the verification loop.** Resolve papers found via web search into canonical API BibTeX with
-     `lit_search.py --arxiv-ids 2610.11858,2611.26256 --out-bib ... --append` or
-     `lit_search.py --dois 10.1145/... --out-bib ... --append` (OpenAlex single-DOI lookup costs 0 credits even
-     without a key). Only for papers verified directly on official venue/publisher pages not yet indexed by
-     arXiv/OpenAlex, add the entry with an adjacent comment directly above it (no blank line) plus a `doi`, `eprint`,
-     or `url` field: `% verified_via: web_search`, `% verified_via: doi`, or `% verified_via: user_provided`.
-     Never invent references. `--append` skips keys and titles already present.
+     (a) share the key to save locally via `lit_search.py setup --openalex-key <KEY>`
+     (`~/.config/semi-auto-research/config.json`, never inside the repo), or (b) set `OPENALEX_API_KEY` or run
+     `lit_search.py setup --openalex-key` in their terminal. Do **not** run arXiv, DBLP, or web searches until
+     OpenAlex is configured (`harvest` enforces this gate and provides no bypass flag).
+   - **Step 2.2 — Plan & harvest.** Write a concise search plan JSON and pipe it via stdin (`--plan -`, avoiding
+     shell quoting issues):
+     ```json
+     {
+       "topic": "agent skill fault localization and repair",
+       "facets": {
+         "target": ["agent skill", "agent skills", "SKILL.md", "skill library"],
+         "actions": ["fault localization", "defect", "repair", "self-evolution"]
+       },
+       "extra_queries": ["multi-agent failure attribution"],
+       "year_from": 2025,
+       "year_to": 2026,
+       "arxiv_categories": ["cs.SE", "cs.AI", "cs.CL", "cs.MA", "cs.CR"],
+       "venue_tiers": ["ccf_a", "top_ai", "preprint"],
+       "extra_venues": [],
+       "per_query_limit": 25
+     }
+     ```
+     Run `lit_search.py harvest --plan -`. It defaults to arXiv (date, relevance, and venue-comment sweeps) and
+     OpenAlex, merges duplicates across sources, tags venues against `assets/venues.json` (`ccf_a`, `top_ai`,
+     `accepted_main`, `accepted_workshop`, `accepted_other_track`, `under_review`, `preprint`), stores the full
+     corpus in a temp `session.json`, and prints a compact ranked table (`P001`, ...) without full abstracts.
+     DBLP is supported as an opt-in source (`"sources": ["arxiv", "openalex", "dblp"]`); it fails fast without
+     retrying if `dblp.org` serves an anti-bot HTML challenge.
+   - **Step 2.3 — Bounded harness web supplement.** Review the compact table and `stats` coverage breakdown. Run
+     only 2–4 targeted harness web searches (e.g., `search_web` / WebSearch) for blind spots such as freshly
+     accepted CCF-A programs, OpenReview notices, or system nicknames not yet indexed. Collect arXiv IDs/DOIs.
+   - **Step 2.4 — Resolve & cross-check DOIs.** Merge web findings back into the session and verify arXiv-attached
+     DOIs (OpenAlex 0-credit single-DOI lookup with best-effort CrossRef fallback; mismatched DOIs are stripped
+     and flagged):
+     ```
+     lit_search.py resolve --session <session_path> --arxiv-ids 2610.11858,2611.26256 --dois 10.1145/... --verify-dois
+     ```
+     Only for papers verified directly on official venue/publisher pages not yet indexed by any API, pass
+     `--web-records <json|->` (requires `title`, `authors`, `year`, and `url` or `doi`; stamped
+     `% verified_via: web_search`). Never invent references.
+   - **Step 2.5 — Inspect & export.** Fetch full abstracts only for shortlisted IDs, then export verified BibTeX:
+     ```
+     lit_search.py inspect --session <session_path> --ids P001,P004 --format markdown
+     lit_search.py export-bib --session <session_path> --ids P001,P004 --out-bib <repo>/docs/ideation/vX/literature.bib --append --verify-dois
+     ```
+     `export-bib` picks the highest-authority provenance source (`openalex` > `dblp` > `crossref` > `arxiv` >
+     `web_search`), omits any rejected mismatched DOI, and deduplicates keys and titles on `--append`.
 3. **Verify.** `verify_bib.py --bib <bib> --require-provenance` (add `--online` when the network allows; it
    re-resolves DOIs/arXiv ids and rejects title mismatches).
 4. **Gap → falsifiable idea.** Compare the closest works on framing, mechanism, benchmark assumptions, and failure

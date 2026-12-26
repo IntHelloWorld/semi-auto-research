@@ -500,6 +500,338 @@ class TestCore(Base):
             if old_key is not None:
                 os.environ[_common.OPENALEX_API_KEY_ENV] = old_key
 
+    def test_lit_search_subcommand_pipeline(self) -> None:
+        cfg_file = self.tmp / "pipeline_config.json"
+        session_dir = self.tmp / "lit_sessions"
+        cwd_dir = self.tmp / "clean_cwd"
+        cwd_dir.mkdir()
+        old_cfg = os.environ.get(_common.USER_CONFIG_ENV)
+        old_key = os.environ.pop(_common.OPENALEX_API_KEY_ENV, None)
+        old_sdir = os.environ.get(lit_search._SESSION_DIR_ENV)
+        os.environ[_common.USER_CONFIG_ENV] = str(cfg_file)
+        os.environ[lit_search._SESSION_DIR_ENV] = str(session_dir)
+
+        def run_stdin(stdin_text: str, *args: object) -> tuple[int, dict, str]:
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS / "lit_search.py"), *map(str, args)],
+                input=stdin_text, cwd=str(cwd_dir),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            try:
+                payload = json.loads(proc.stdout)
+            except json.JSONDecodeError:
+                payload = {}
+            return proc.returncode, payload, proc.stdout + proc.stderr
+
+        try:
+            # 1. Venue classification state machine checks (unit level)
+            catalog = lit_search._load_venue_catalog(["EACL"])
+            cases = [
+                ("Accepted at ICSE 2027", "ccf_a", "accepted_main", "ICSE 2027"),
+                ("Accepted at NIER@ICSE 2027", "ccf_a", "accepted_other_track", "ICSE 2027"),
+                ("Accepted at AGENT 2027 (ICSE Workshop). This work has been submitted to the IEEE for possible publication.",
+                 "ccf_a", "accepted_workshop", "ICSE 2027"),
+                ("Submitted to NeurIPS 2026", "preprint", "under_review", "arXiv preprint"),
+                ("Under review in IEEE S&P 2027", "preprint", "under_review", "arXiv preprint"),
+                ("Accepted at AAAI-27 main track", "ccf_a", "accepted_main", "AAAI 2027"),
+                ("Accepted to Findings of EACL 2027", "custom", "accepted_other_track", "EACL 2027"),
+                ("12 pages, 4 figures, preprint.", "preprint", "preprint", "arXiv preprint"),
+            ]
+            for comment, exp_tier, exp_status, exp_canon in cases:
+                rec = lit_search._classify_venue(
+                    lit_search._rec("arxiv", "2612.00001", "misc", "Sample Title", ["A B"], "2026",
+                                    "arXiv preprint", eprint="2612.00001", comment=comment),
+                    catalog,
+                )
+                self.assertEqual(
+                    (rec["venue_tier"], rec["venue_status"], rec["canonical_venue"]),
+                    (exp_tier, exp_status, exp_canon),
+                    f"Mismatch for comment: {comment!r}",
+                )
+            # Without extra_venues, EACL must NOT match ACL (ccf_a)
+            default_cat = lit_search._load_venue_catalog()
+            eacl_rec = lit_search._classify_venue(
+                lit_search._rec("arxiv", "2612.00002", "misc", "Sample", ["A B"], "2026",
+                                "arXiv preprint", eprint="2612.00002", comment="Accepted to Findings of EACL 2027"),
+                default_cat,
+            )
+            self.assertNotEqual(eacl_rec["venue_tier"], "ccf_a")
+
+            # DBLP parser edge cases: single dict hit/author, numeric suffix, trailing period, CoRR
+            single_dblp = lit_search._parse_dblp({
+                "result": {"hits": {"hit": {
+                    "@id": "h1",
+                    "info": {
+                        "key": "journals/corr/abs-2612-99999",
+                        "title": "Solo Author Preprint.",
+                        "authors": {"author": {"text": "Jane Doe 0001"}},
+                        "venue": "CoRR",
+                        "year": "2026",
+                        "type": "Informal and Other Publications",
+                        "ee": "https://arxiv.org/abs/2612.99999",
+                    },
+                }}}
+            })
+            self.assertEqual(len(single_dblp), 1)
+            self.assertEqual(single_dblp[0]["title"], "Solo Author Preprint")
+            self.assertEqual(single_dblp[0]["authors"], ["Jane Doe"])
+            self.assertEqual(single_dblp[0]["venue"], "arXiv preprint")
+            self.assertEqual(single_dblp[0]["eprint"], "2612.99999")
+            self.assertEqual(single_dblp[0]["entry_type"], "misc")
+
+            # 2. Build offline fixture covering arXiv, DBLP, OpenAlex, CrossRef, and mismatched DOI
+            fixture = self.tmp / "pipeline_fixture.json"
+            arxiv_xml = (
+                '<?xml version="1.0"?>'
+                '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">'
+                "<entry>"
+                "<id>http://arxiv.org/abs/2611.26256v1</id>"
+                "<published>2026-11-19T00:00:00Z</published>"
+                "<title>SkillBridge: Cost-Aware Diagnosis and Repair of Cross-OS Compatibility Defects in Agent Skills</title>"
+                "<summary>Full arXiv abstract for SkillBridge.</summary>"
+                "<arxiv:comment>Accepted at ICSE 2027</arxiv:comment>"
+                '<category term="cs.SE"/>'
+                "<author><name>Anjie Xu</name></author>"
+                "</entry>"
+                "<entry>"
+                "<id>http://arxiv.org/abs/2610.11858v1</id>"
+                "<published>2026-10-08T00:00:00Z</published>"
+                "<title>Trajectory-Guided Fault Localization for Agent Skill Evolution</title>"
+                "<summary>SkillMorph compares failure and success trajectories.</summary>"
+                "<arxiv:doi>10.1145/3797113</arxiv:doi>"
+                '<category term="cs.SE"/>'
+                "<author><name>Yu Ge</name></author>"
+                "</entry>"
+                "<entry>"
+                "<id>http://arxiv.org/abs/2612.11838v1</id>"
+                "<published>2026-12-06T00:00:00Z</published>"
+                "<title>Right Tool Wrong Task</title>"
+                "<summary>Security screening for agent skills.</summary>"
+                "<arxiv:comment>Under review in IEEE S&amp;P 2027</arxiv:comment>"
+                '<category term="cs.CR"/>'
+                "<author><name>Ismail Hossain</name></author>"
+                "</entry>"
+                "</feed>"
+            )
+            dblp_json = {
+                "result": {"hits": {"hit": [
+                    {
+                        "@id": "d1",
+                        "info": {
+                            "key": "conf/icse/Xu27",
+                            "title": "SkillBridge: Cost-Aware Diagnosis and Repair of Cross-OS Compatibility Defects in Agent Skills.",
+                            "authors": {"author": [{"text": "Anjie Xu 0001"}, {"text": "Leye Wang"}]},
+                            "venue": "ICSE",
+                            "year": "2027",
+                            "type": "Conference and Workshop Papers",
+                            "doi": "10.1145/skillbridge",
+                            "ee": ["https://doi.org/10.1145/skillbridge", "https://arxiv.org/abs/2611.26256"],
+                        },
+                    },
+                    {
+                        "@id": "d2",
+                        "info": {
+                            "key": "journals/pacmse/Ge26",
+                            "title": "Spectrum-Based Failure Attribution for Multi-agent Systems.",
+                            "authors": {"author": [{"text": "Yu Ge 0002"}]},
+                            "venue": "Proc. ACM Softw. Eng.",
+                            "year": "2026",
+                            "type": "Journal Articles",
+                            "doi": "10.1145/3797113",
+                            "ee": "https://doi.org/10.1145/3797113",
+                        },
+                    },
+                ]}}
+            }
+            oa_json = {"results": [{
+                "id": "https://openalex.org/W100",
+                "display_name": "SkillBridge: Cost-Aware Diagnosis and Repair of Cross-OS Compatibility Defects in Agent Skills",
+                "publication_year": 2027,
+                "publication_date": "2027-01-10",
+                "doi": "https://doi.org/10.1145/skillbridge",
+                "type": "proceedings-article",
+                "cited_by_count": 19,
+                "primary_location": {"source": {"display_name": "International Conference on Software Engineering"}},
+                "authorships": [{"author": {"display_name": "Anjie Xu"}}],
+            }]}
+            oa_dois = {
+                "10.1145/3797113": {
+                    "id": "https://openalex.org/W7166683690",
+                    "display_name": "Spectrum-Based Failure Attribution for Multi-agent Systems",
+                    "publication_year": 2026,
+                    "publication_date": "2026-06-30",
+                    "doi": "https://doi.org/10.1145/3797113",
+                    "type": "article",
+                    "cited_by_count": 67,
+                    "primary_location": {"source": {"display_name": "Proceedings of the ACM on Software Engineering"}},
+                    "authorships": [{"author": {"display_name": "Yu Ge"}}],
+                },
+            }
+            cr_dois = {
+                "10.1145/crfallback": {
+                    "message": {
+                        "DOI": "10.1145/crfallback",
+                        "title": ["CrossRef Only Verified Paper"],
+                        "author": [{"given": "Ada", "family": "Lovelace"}],
+                        "published-print": {"date-parts": [[2026, 5]]},
+                        "container-title": ["Proceedings of the ACM on Software Engineering"],
+                        "type": "journal-article",
+                        "URL": "https://doi.org/10.1145/crfallback",
+                        "abstract": "<jats:p>Abstract via CrossRef.</jats:p>",
+                    }
+                }
+            }
+            write(fixture, json.dumps({
+                "arxiv": [arxiv_xml],
+                "dblp": [dblp_json],
+                "openalex": [oa_json],
+                "dois": oa_dois,
+                "crossref_dois": cr_dois,
+                "rate_limit": {"daily_remaining_usd": 1.0},
+            }))
+
+            plan_json = json.dumps({
+                "topic": "agent skill defect repair",
+                "sources": ["arxiv", "dblp", "openalex"],
+                "facets": {
+                    "target": ["agent skill", "agent skills"],
+                    "actions": ["defect", "repair", "fault localization"],
+                },
+                "extra_queries": ["multi-agent failure attribution"],
+                "year_from": 2025,
+                "year_to": 2027,
+                "arxiv_categories": ["cs.SE", "cs.CR"],
+                "venue_tiers": ["ccf_a", "top_ai", "preprint"],
+                "per_query_limit": 10,
+            })
+
+            # 3. Hard OpenAlex gate blocks harvest even with --offline-fixture
+            blocked = self.fail("lit_search.py", "harvest", "--plan", "-", "--offline-fixture", fixture,
+                                contains="openalex_not_configured")
+            self.assertEqual(blocked.get("gate_blocked"), "openalex_not_configured")
+            self.assertFalse(session_dir.exists())
+
+            # 4. Configure OpenAlex key via `setup` and verify via `check`
+            setup_res = self.ok("lit_search.py", "setup", "--openalex-key", "oa_pipe_secret_12345")
+            self.assertEqual(setup_res["masked_key"], "oa_p...2345")
+            chk_res = self.ok("lit_search.py", "check", "--offline-fixture", fixture)
+            self.assertTrue(chk_res["configured"])
+
+            # 5. Harvest via stdin plan; verify temp session and compact stdout
+            rc, h_res, h_out = run_stdin(plan_json, "harvest", "--plan", "-", "--offline-fixture", fixture, "--top", "10")
+            self.assertEqual(rc, 0, h_out)
+            sess_path = Path(h_res["session_path"])
+            self.assertTrue(sess_path.is_file())
+            self.assertTrue(_common.is_under(sess_path, session_dir))
+            self.assertEqual(list(cwd_dir.iterdir()), [])  # zero pollution in CWD
+
+            # 4 distinct papers: SkillBridge (merged from 3 sources), SkillMorph, FAMAS (NOT merged with SkillMorph!), Right Tool
+            self.assertEqual(h_res["total_candidates"], 4, json.dumps(h_res["candidates"], indent=2))
+            for row in h_res["candidates"]:
+                self.assertNotIn("summary", row)
+                self.assertNotIn("bibtex", row)
+
+            sb = next(r for r in h_res["candidates"] if "SkillBridge" in r["title"])
+            self.assertEqual(set(sb["sources"]), {"arxiv", "dblp", "openalex"})
+            self.assertEqual(sb["venue_tier"], "ccf_a")
+            self.assertEqual(sb["venue_status"], "accepted_main")
+            self.assertEqual(sb["cited_by_count"], 19)
+
+            rt = next(r for r in h_res["candidates"] if "Right Tool" in r["title"])
+            self.assertEqual(rt["venue_tier"], "preprint")
+            self.assertEqual(rt["venue_status"], "under_review")
+
+            sm = next(r for r in h_res["candidates"] if "Trajectory-Guided" in r["title"])
+            famas = next(r for r in h_res["candidates"] if "Spectrum-Based" in r["title"])
+            self.assertNotEqual(sm["local_id"], famas["local_id"])
+
+            # 6. Resolve CrossRef fallback DOI + web record + verify DOIs (catches SkillMorph mismatch)
+            web_file = self.tmp / "web_records.json"
+            write(web_file, json.dumps([{
+                "title": "Official Venue Web Paper",
+                "authors": ["Grace Hopper"],
+                "year": "2026",
+                "venue": "ICSE 2026",
+                "url": "https://example.org/icse26/paper",
+            }]))
+            res_out = self.ok(
+                "lit_search.py", "resolve", "--session", sess_path,
+                "--dois", "10.1145/crfallback",
+                "--web-records", web_file,
+                "--verify-dois",
+                "--offline-fixture", fixture,
+            )
+            self.assertEqual(res_out["total_candidates"], 6)
+            self.assertEqual(len(res_out["added_ids"]), 2)
+            sm_check = next(c for c in res_out["doi_checks"] if c["local_id"] == sm["local_id"])
+            self.assertEqual(sm_check["status"], "mismatch")
+
+            # 7. Selective inspect returns full abstract and rejected_doi
+            ins = self.ok("lit_search.py", "inspect", "--session", sess_path, "--ids", f"{sb['local_id']},{sm['local_id']}")
+            self.assertEqual(ins["count"], 2)
+            ins_sb = next(it for it in ins["items"] if it["local_id"] == sb["local_id"])
+            ins_sm = next(it for it in ins["items"] if it["local_id"] == sm["local_id"])
+            self.assertEqual(ins_sb["summary"], "Full arXiv abstract for SkillBridge.")
+            self.assertEqual(ins_sm["doi"], "")
+            self.assertEqual(ins_sm["rejected_doi"], "10.1145/3797113")
+
+            rc_md, _, md_out = run("lit_search.py", "inspect", "--session", sess_path, "--ids", sb["local_id"], "--format", "markdown")
+            self.assertEqual(rc_md, 0, md_out)
+            self.assertIn("Full arXiv abstract for SkillBridge.", md_out)
+
+            # 8. Export BibTeX strips mismatched DOI and passes verify_bib.py
+            bib_out = self.tmp / "exported.bib"
+            export_ids = ",".join([sb["local_id"], sm["local_id"], *res_out["added_ids"]])
+            exp = self.ok("lit_search.py", "export-bib", "--session", sess_path, "--ids", export_ids, "--out-bib", bib_out)
+            self.assertEqual(exp["exported_count"], 4)
+            bib_text = bib_out.read_text(encoding="utf-8")
+            self.assertNotIn("10.1145/3797113", bib_text)
+            self.assertIn("10.1145/crfallback", bib_text)
+            self.assertIn("% verified_via: openalex", bib_text)
+            self.assertIn("% verified_via: crossref", bib_text)
+            self.assertIn("% verified_via: web_search", bib_text)
+            self.ok("verify_bib.py", "--bib", bib_out, "--require-provenance")
+            # Re-exporting with --append skips duplicates
+            exp_dup = self.ok("lit_search.py", "export-bib", "--session", sess_path, "--ids", sb["local_id"],
+                              "--out-bib", bib_out, "--append")
+            self.assertEqual((exp_dup["exported_count"], exp_dup["skipped_duplicates"]), (0, 1))
+
+            # 9. Default harvest sources exclude DBLP (run only arxiv + openalex)
+            default_plan = json.dumps({
+                "topic": "agent skill default sources",
+                "facets": {"target": ["agent skill"], "actions": ["repair"]},
+                "year_from": 2025,
+                "year_to": 2027,
+            })
+            rc_def, d_res, d_out = run_stdin(default_plan, "harvest", "--plan", "-", "--offline-fixture", fixture)
+            self.assertEqual(rc_def, 0, d_out)
+            self.assertEqual(set(d_res["stats"]["per_source_hits"].keys()), {"arxiv", "openalex"})
+
+            # 10. Opt-in DBLP fails fast on anti-bot HTML challenge while keeping arXiv/OpenAlex results
+            bot_fixture = self.tmp / "dblp_bot_fixture.json"
+            write(bot_fixture, json.dumps({
+                "arxiv": [arxiv_xml],
+                "dblp": ["<!doctype html><html><head><title>Making sure you&#39;re not a bot!</title></head></html>"],
+                "openalex": [oa_json],
+            }))
+            rc_bot, b_res, b_out = run_stdin(plan_json, "harvest", "--plan", "-", "--offline-fixture", bot_fixture)
+            self.assertEqual(rc_bot, 0, b_out)
+            self.assertTrue(b_res["ok"])
+            self.assertGreater(b_res["total_candidates"], 0)
+            self.assertIn("anti-bot HTML challenge", b_res["stats"]["errors"].get("dblp", ""))
+            self.assertEqual(len(b_res["stats"]["queries_run"]["dblp"]), 1)
+        finally:
+            if old_cfg is None:
+                os.environ.pop(_common.USER_CONFIG_ENV, None)
+            else:
+                os.environ[_common.USER_CONFIG_ENV] = old_cfg
+            if old_key is not None:
+                os.environ[_common.OPENALEX_API_KEY_ENV] = old_key
+            if old_sdir is None:
+                os.environ.pop(lit_search._SESSION_DIR_ENV, None)
+            else:
+                os.environ[lit_search._SESSION_DIR_ENV] = old_sdir
+
 
 class TestGatesAndRuns(Base):
     def test_gate_chain_approval_notes_and_locks(self) -> None:
