@@ -676,6 +676,7 @@ class TestCore(Base):
             # 3. Combined initial gate: neither configured -> check & harvest both block
             chk_none = self.fail("lit_search.py", "check", "--offline-fixture", fixture, contains="contact_email")
             self.assertEqual(chk_none["missing_requirements"], ["openalex_api_key", "contact_email"])
+            self.assertEqual(chk_none["openalex_key_source"], "none")
             blocked_none = self.fail("lit_search.py", "harvest", "--plan", "-", "--offline-fixture", fixture,
                                      contains="setup_incomplete")
             self.assertEqual(blocked_none["gate_blocked"], "setup_incomplete")
