@@ -36,7 +36,7 @@ _ORG_AUTHOR_RE = re.compile(
     re.IGNORECASE,
 )
 _OPENALEX_DOI_BATCH_SIZE = 40
-_ARXIV_ID_BATCH_SIZE = 40
+_ARXIV_ID_BATCH_SIZE = 80
 _CROSSREF_VENUE_TITLE_THRESHOLD = 0.85
 
 
@@ -156,7 +156,13 @@ def _extract_arxiv_from_openalex(item: dict[str, Any]) -> str:
     for loc in item.get("locations") or []:
         if isinstance(loc, dict) and loc.get("landing_page_url"):
             cands.append(str(loc["landing_page_url"]))
-    return _extract_arxiv_from_urls(cands)
+    found = _extract_arxiv_from_urls(cands)
+    if found:
+        return found
+    doi = _normalize_doi(str(item.get("doi") or ""))
+    if doi.lower().startswith("10.48550/arxiv."):
+        return _normalize_arxiv_id(doi[len("10.48550/arxiv."):])
+    return ""
 
 
 def _strip_html(text: str) -> str:

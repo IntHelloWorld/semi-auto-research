@@ -10,6 +10,7 @@ import re
 import tempfile
 import time
 import urllib.error
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -431,6 +432,41 @@ def _verify_records_dois(records: list[dict[str, Any]], key: str | None, timeout
     return results
 
 
+def _enrich_arxiv_only_records(records: list[dict[str, Any]], timeout: int, fixture: dict[str, Any] | None,
+                               catalog: list[dict[str, Any]], limit: int = 80) -> tuple[list[str], str | None]:
+    """Batch-enrich OpenAlex-only records that carry an arXiv ID with arXiv comments and exact dates."""
+    candidates = [r for r in records if r.get("eprint") and "arxiv" not in (r.get("sources") or [])]
+    if not candidates:
+        return [], None
+    candidates.sort(
+        key=lambda r: (
+            r.get("venue_status") == "preprint",
+            _is_placeholder_date(str(r.get("published") or "")),
+            r.get("cited_by_count") or 0,
+        ),
+        reverse=True,
+    )
+    targets = candidates[:max(1, limit)]
+    arx_ids = [_normalize_arxiv_id(r["eprint"]) for r in targets]
+    try:
+        items = _fetch_arxiv_ids(arx_ids, timeout, fixture)
+    except (urllib.error.URLError, TimeoutError, ET.ParseError, OSError, ValueError) as exc:
+        return [], str(exc)
+    arx_hits = {_normalize_arxiv_id(it.get("eprint") or ""): it for it in items if it.get("eprint")}
+    enriched_eprints: list[str] = []
+    seen: set[str] = set()
+    for rec in targets:
+        ep = _normalize_arxiv_id(rec["eprint"])
+        inc = arx_hits.get(ep)
+        if inc and _title_ratio(inc.get("title") or "", rec.get("title") or "") >= _TITLE_MERGE_THRESHOLD:
+            if _merge_two(rec, inc):
+                _classify_venue(rec, catalog)
+                if ep not in seen:
+                    enriched_eprints.append(ep)
+                    seen.add(ep)
+    return enriched_eprints, None
+
+
 def _enrich_records(records: list[dict[str, Any]], key: str | None, timeout: int,
                     fixture: dict[str, Any] | None, catalog: list[dict[str, Any]],
                     contact_email: str | None = None) -> tuple[list[str], dict[str, str]]:
@@ -538,29 +574,72 @@ def _tsv_cell(value: Any) -> str:
     return re.sub(r"[\t\r\n]+", " ", str(value)).strip()
 
 
+def _compact_tier_status(tier: str, status: str) -> str:
+    t = (tier or "preprint").lower()
+    s = (status or "preprint").lower()
+    if s in ("artifact", "preprint"):
+        return s
+    if s == "under_review":
+        return "review"
+    s_short = {"accepted_main": "main", "accepted_workshop": "ws", "accepted_other_track": "other"}.get(s, s)
+    t_short = "other" if t == "other_peer_reviewed" else t
+    return f"{t_short}:{s_short}"
+
+
+def _compact_venue(venue: Any, max_chars: int = 36) -> str:
+    clean = _collapse(venue)
+    if not clean:
+        return ""
+    if clean.lower() == "arxiv preprint":
+        return "arXiv"
+    clean = clean.replace(" (CERN European Organization for Nuclear Research)", "")
+    return _truncate_text(clean, max_chars) if max_chars > 0 else clean
+
+
 def _format_compact_tsv(rows: list[dict[str, Any]], header_lines: list[str] | None = None) -> str:
-    cols = ("local_id", "published", "venue_year", "venue_tier", "venue_status", "canonical_venue",
-            "cited_by_count", "score", "eprint", "doi", "title", "warnings")
     out = list(header_lines or [])
-    out.append("id\tpublished\tv_year\ttier\tstatus\tvenue\tcites\tscore\teprint\tdoi\ttitle\twarnings")
+    out.append("id\tdate\ttier\tvenue\tcites\tscore\teprint\tdoi\ttitle\twarnings")
     for row in rows:
-        out.append("\t".join(_tsv_cell(row.get(c)) for c in cols))
+        eprint = str(row.get("eprint") or "")
+        doi = "" if (eprint and _is_self_arxiv_doi(row, str(row.get("doi") or ""))) else row.get("doi")
+        cells = (
+            row.get("local_id"),
+            row.get("published") or row.get("year"),
+            _compact_tier_status(str(row.get("venue_tier") or ""), str(row.get("venue_status") or "")),
+            _compact_venue(row.get("canonical_venue")),
+            row.get("cited_by_count"),
+            row.get("score"),
+            eprint,
+            doi,
+            row.get("title"),
+            _truncate_text(_tsv_cell(row.get("warnings")), 80),
+        )
+        out.append("\t".join(_tsv_cell(c) for c in cells))
     return "\n".join(out)
 
 
 def _filter_records(records: list[dict[str, Any]], tier: str | None = None, status: str | None = None,
                     min_score: float | None = None, year_from: int | None = None, year_to: int | None = None,
                     venue_year_from: int | None = None, venue_year_to: int | None = None,
-                    keyword: str | None = None, exclude_artifacts: bool = True,
-                    sort_by: str = "score") -> list[dict[str, Any]]:
+                    keyword: str | None = None, keyword_any: str | None = None,
+                    has_eprint: bool = False, exclude_hosts: str | None = None,
+                    exclude_non_arxiv_preprints: bool = False,
+                    exclude_artifacts: bool = True, sort_by: str = "score") -> list[dict[str, Any]]:
     tiers = {t.strip().lower() for t in _split_csv(tier)}
     statuses = {s.strip().lower() for s in _split_csv(status)}
     kw = (keyword or "").strip().lower()
+    kw_any = [k.strip().lower() for k in _split_csv(keyword_any) if k.strip()]
+    ex_hosts = [h.strip().lower() for h in _split_csv(exclude_hosts) if h.strip()]
     out: list[dict[str, Any]] = []
     for rec in records:
         r_tier = str(rec.get("venue_tier") or "preprint").lower()
         r_status = str(rec.get("venue_status") or "preprint").lower()
+        r_eprint = str(rec.get("eprint") or "").strip()
         if exclude_artifacts and r_status == "artifact":
+            continue
+        if has_eprint and not r_eprint:
+            continue
+        if exclude_non_arxiv_preprints and r_tier == "preprint" and not r_eprint:
             continue
         if tiers and r_tier not in tiers:
             continue
@@ -582,9 +661,17 @@ def _filter_records(records: list[dict[str, Any]], tier: str | None = None, stat
                 continue
             if (venue_year_from is not None and vyr < venue_year_from) or (venue_year_to is not None and vyr > venue_year_to):
                 continue
-        if kw:
+        if ex_hosts:
+            host_hay = " ".join((str(rec.get("canonical_venue") or ""), str(rec.get("venue") or ""))).lower()
+            if not r_eprint:
+                host_hay += " " + " ".join((str(rec.get("doi") or ""), str(rec.get("url") or ""))).lower()
+            if any(h in host_hay for h in ex_hosts):
+                continue
+        if kw or kw_any:
             hay = " ".join((str(rec.get("title") or ""), str(rec.get("summary") or ""), str(rec.get("comment") or ""), str(rec.get("canonical_venue") or ""))).lower()
-            if kw not in hay:
+            if kw and kw not in hay:
+                continue
+            if kw_any and not any(k in hay for k in kw_any):
                 continue
         out.append(rec)
     if sort_by == "date":
@@ -612,6 +699,36 @@ def _truncate_text(text: str, max_chars: int) -> str:
     if " " in cut and len(cut) > max_chars // 2:
         cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:")
     return f"{cut}..."
+
+
+def _format_inspect_brief(items: list[dict[str, Any]], max_abstract_chars: int = 240) -> str:
+    eff_chars = max_abstract_chars if max_abstract_chars > 0 else 240
+    blocks = []
+    for it in items:
+        authors = [str(a).strip() for a in (it.get("authors") or []) if str(a).strip()]
+        authors_short = f"{', '.join(authors[:3])} et al." if len(authors) > 3 else (", ".join(authors) or "Unknown")
+        eprint = str(it.get("eprint") or "")
+        doi = str(it.get("doi") or "")
+        id_parts = []
+        if eprint:
+            id_parts.append(f"arXiv:{eprint}")
+        if doi and not (eprint and _is_self_arxiv_doi(it, doi)):
+            id_parts.append(f"DOI:{doi}")
+        if not id_parts and it.get("url"):
+            id_parts.append(str(it["url"]))
+        tier_status = _compact_tier_status(str(it.get("venue_tier") or ""), str(it.get("venue_status") or ""))
+        venue_short = _compact_venue(it.get("canonical_venue"))
+        date_str = str(it.get("published") or it.get("year") or "")
+        cites = it.get("cited_by_count")
+        cites_str = str(cites) if cites is not None else "-"
+        lines = [
+            f"[{it['local_id']}] {it.get('title') or ''}",
+            f"  {venue_short} ({tier_status}) | {date_str} | cites={cites_str} | {' | '.join(id_parts) or 'no-id'} | {authors_short}",
+        ]
+        if it.get("summary"):
+            lines.append(f"  Abs: {_truncate_text(str(it['summary']), eff_chars)}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
 def _format_inspect_markdown(items: list[dict[str, Any]], max_abstract_chars: int = 0) -> str:
@@ -672,7 +789,18 @@ def _quote_phrase(term: str) -> str:
     return f'"{t}"' if " " in t and not (t.startswith('"') and t.endswith('"')) else t
 
 
-def _compile_plan_queries(plan: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+def _normalize_sort_list(raw: Any, allowed: tuple[str, ...], default: list[str]) -> list[str]:
+    if not isinstance(raw, list):
+        return list(default)
+    out: list[str] = []
+    for item in raw:
+        val = str(item).strip().lower()
+        if val in allowed and val not in out:
+            out.append(val)
+    return out or list(default)
+
+
+def _build_plan_specs(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
     raw_facets = plan.get("facets") if isinstance(plan.get("facets"), dict) else {}
     facets = {str(k): [str(x).strip() for x in v if str(x).strip()]
               for k, v in raw_facets.items() if isinstance(v, list) and any(str(x).strip() for x in v)}
@@ -686,10 +814,11 @@ def _compile_plan_queries(plan: dict[str, Any]) -> dict[str, list[dict[str, Any]
     oa_expr = " AND ".join("(" + " OR ".join(_quote_phrase(t) for t in grp[:6]) + ")" for grp in facet_lists[:3]) if facet_lists else (explicit[0] if explicit else "")
     tail = extras + (explicit if facet_lists else explicit[1:])
 
+    arxiv_sorts = _normalize_sort_list(plan.get("arxiv_core_sorts"), ("date", "relevance"), ["date", "relevance"])
+    arxiv_tag_map = {"date": "recent", "relevance": "relevance"}
     arxiv_specs: list[dict[str, Any]] = []
     if arxiv_expr:
-        arxiv_specs += [{"query": arxiv_expr, "field": "raw", "sort_by": "date", "tag": "recent"},
-                        {"query": arxiv_expr, "field": "raw", "sort_by": "relevance", "tag": "relevance"}]
+        arxiv_specs += [{"query": arxiv_expr, "field": "raw", "sort_by": s, "tag": arxiv_tag_map[s]} for s in arxiv_sorts]
     if any(t in ("ccf_a", "top_ai") for t in tiers) and facet_lists:
         target = "(" + " OR ".join(f"all:{_quote_phrase(t)}" for t in facet_lists[0][:5]) + ")"
         co = "(" + " OR ".join(f"co:{v}" for v in _DEFAULT_COMMENT_VENUES) + ")"
@@ -701,11 +830,22 @@ def _compile_plan_queries(plan: dict[str, Any]) -> dict[str, list[dict[str, Any]
         arxiv_specs.append({"query": venue_q, "field": "raw", "sort_by": "date", "tag": "venue_comment"})
     arxiv_specs += [{"query": eq, "field": "all", "sort_by": "relevance", "tag": "extra"} for eq in tail]
 
+    oa_sorts = _normalize_sort_list(plan.get("openalex_core_sorts"), ("citations", "date", "relevance"), ["citations", "date"])
+    oa_tag_map = {"citations": "citations", "date": "recent", "relevance": "relevance"}
     oa_specs: list[dict[str, Any]] = []
     if oa_expr:
-        oa_specs += [{"query": oa_expr, "field": "title_and_abstract", "sort_by": "citations", "tag": "citations"},
-                     {"query": oa_expr, "field": "title_and_abstract", "sort_by": "date", "tag": "recent"}]
+        oa_specs += [{"query": oa_expr, "field": "title_and_abstract", "sort_by": s, "tag": oa_tag_map[s]} for s in oa_sorts]
     oa_specs += [{"query": eq, "field": "title_and_abstract", "sort_by": "relevance", "tag": "extra"} for eq in tail]
+    return arxiv_specs, oa_specs, max_q
+
+
+def _count_uncapped_plan_queries(plan: dict[str, Any]) -> dict[str, int]:
+    arxiv_specs, oa_specs, _ = _build_plan_specs(plan)
+    return {"arxiv": len(arxiv_specs), "openalex": len(oa_specs)}
+
+
+def _compile_plan_queries(plan: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    arxiv_specs, oa_specs, max_q = _build_plan_specs(plan)
 
     def _cap(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if len(specs) <= max_q:

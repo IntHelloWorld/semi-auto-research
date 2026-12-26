@@ -1096,6 +1096,312 @@ class TestCore(Base):
             else:
                 os.environ[lit_search._SESSION_DIR_ENV] = old_sdir
 
+    def test_lit_search_efficiency_v2_features(self) -> None:
+        cfg_file = self.tmp / "v2_config.json"
+        session_dir = self.tmp / "v2_sessions"
+        old_cfg = os.environ.get(_common.USER_CONFIG_ENV)
+        old_key = os.environ.pop(_common.OPENALEX_API_KEY_ENV, None)
+        old_email = os.environ.pop(_common.CONTACT_EMAIL_ENV, None)
+        old_mailto = os.environ.pop(_common.CROSSREF_MAILTO_ENV, None)
+        old_sdir = os.environ.get(lit_search._SESSION_DIR_ENV)
+        os.environ[_common.USER_CONFIG_ENV] = str(cfg_file)
+        os.environ[lit_search._SESSION_DIR_ENV] = str(session_dir)
+        try:
+            # 1. _extract_arxiv_from_openalex extracts eprint from self-arXiv DOI fallback
+            eprint = lit_search._lit_sources._extract_arxiv_from_openalex({
+                "doi": "https://doi.org/10.48550/arxiv.2606.13317",
+                "primary_location": {"landing_page_url": "https://example.edu/paper"},
+            }) if hasattr(lit_search, "_lit_sources") else __import__("_lit_sources")._extract_arxiv_from_openalex({
+                "doi": "https://doi.org/10.48550/arxiv.2606.13317",
+                "primary_location": {"landing_page_url": "https://example.edu/paper"},
+            })
+            self.assertEqual(eprint, "2606.13317")
+
+            # 2. Configurable core sorts and dropped_queries reporting
+            v2_plan = {
+                "topic": "v2-efficiency",
+                "facets": {"target": ["agent skill"], "actions": ["repair", "fault"]},
+                "extra_queries": ["q1", "q2", "q3"],
+                "arxiv_core_sorts": ["relevance"],
+                "openalex_core_sorts": ["citations"],
+                "max_queries_per_source": 3,
+                "year_from": 2026,
+                "year_to": 2026,
+                "per_query_limit": 10,
+            }
+            compiled = _lit_corpus._compile_plan_queries(v2_plan)
+            self.assertEqual([s["tag"] for s in compiled["arxiv"]], ["relevance", "venue_comment", "extra"])
+            self.assertEqual([s["tag"] for s in compiled["openalex"]], ["citations", "extra"])
+            uncapped = _lit_corpus._count_uncapped_plan_queries(v2_plan)
+            self.assertEqual(uncapped["arxiv"], 5)
+            self.assertEqual(uncapped["openalex"], 4)
+
+            fixture = self.tmp / "v2_fixture.json"
+            arxiv_search_xml = (
+                '<?xml version="1.0"?>'
+                '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">'
+                "<entry>"
+                "<id>http://arxiv.org/abs/2610.55555v1</id>"
+                "<published>2026-10-05T00:00:00Z</published>"
+                "<title>Fault Localization for Skills</title>"
+                "<summary>One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen.</summary>"
+                "<arxiv:doi>10.48550/arxiv.2610.55555</arxiv:doi>"
+                '<category term="cs.SE"/>'
+                "<author><name>Alice One</name></author>"
+                "<author><name>Bob Two</name></author>"
+                "<author><name>Carol Three</name></author>"
+                "<author><name>Dave Four</name></author>"
+                "</entry>"
+                "<entry>"
+                "<id>http://arxiv.org/abs/2610.77777v1</id>"
+                "<published>2026-10-06T00:00:00Z</published>"
+                "<title>Mismatched DOI Skill Paper</title>"
+                "<summary>Has a bad publisher DOI.</summary>"
+                "<arxiv:doi>10.1145/0000bad</arxiv:doi>"
+                '<category term="cs.SE"/>'
+                "<author><name>Eve Five</name></author>"
+                "</entry>"
+                "</feed>"
+            )
+            arxiv_ids_xml = (
+                '<?xml version="1.0"?>'
+                '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">'
+                "<entry>"
+                "<id>http://arxiv.org/abs/2606.13317v1</id>"
+                "<published>2026-06-11T00:00:00Z</published>"
+                "<title>SkillCAT Self-Evolution</title>"
+                "<summary>Contrastive evolution for agent skills.</summary>"
+                "<arxiv:comment>Accepted at AAAI 2027</arxiv:comment>"
+                '<category term="cs.AI"/>'
+                "<author><name>Kunfeng Chen</name></author>"
+                "</entry>"
+                "<entry>"
+                "<id>http://arxiv.org/abs/2602.08234v1</id>"
+                "<published>2026-02-09T00:00:00Z</published>"
+                "<title>SkillRL Recursive Evolution</title>"
+                "<summary>Recursive skill-augmented RL.</summary>"
+                "<arxiv:comment>Accepted at NeurIPS 2026</arxiv:comment>"
+                '<category term="cs.LG"/>'
+                "<author><name>Peng Xia</name></author>"
+                "</entry>"
+                "</feed>"
+            )
+            oa_results = [
+                {
+                    "id": "https://openalex.org/W_CAT",
+                    "display_name": "SkillCAT Self-Evolution",
+                    "publication_year": 2026,
+                    "publication_date": "2026-01-01",
+                    "doi": "https://doi.org/10.48550/arxiv.2606.13317",
+                    "type": "preprint",
+                    "cited_by_count": 32,
+                    "primary_location": {"source": None},
+                    "authorships": [{"author": {"display_name": "Kunfeng Chen"}}],
+                },
+                {
+                    "id": "https://openalex.org/W_PUB",
+                    "display_name": "Real Publisher Skill Paper",
+                    "publication_year": 2026,
+                    "publication_date": "2026-04-09",
+                    "doi": "https://doi.org/10.1145/3805712.3808466",
+                    "type": "proceedings-article",
+                    "cited_by_count": 15,
+                    "primary_location": {"source": {"display_name": "SIGIR 2026", "type": "conference"}},
+                    "authorships": [{"author": {"display_name": "Xingyan Liu"}}],
+                },
+                {
+                    "id": "https://openalex.org/W_CHEM",
+                    "display_name": "Unrelated ChemRxiv Preprint on Drift",
+                    "publication_year": 2026,
+                    "publication_date": "2026-07-01",
+                    "doi": "https://doi.org/10.26434/chemrxiv.123",
+                    "type": "preprint",
+                    "primary_location": {"source": {"display_name": "ChemRxiv", "type": "repository"}},
+                    "authorships": [{"author": {"display_name": "Chem Author"}}],
+                },
+                {
+                    "id": "https://openalex.org/W_ZEN",
+                    "display_name": "Zenodo Note on Skill Repair",
+                    "publication_year": 2026,
+                    "publication_date": "2026-07-02",
+                    "doi": "https://doi.org/10.5281/zenodo.77777",
+                    "type": "preprint",
+                    "primary_location": {"source": {"display_name": "Zenodo (CERN European Organization for Nuclear Research)", "type": "repository"}},
+                    "authorships": [{"author": {"display_name": "Zen Author"}}],
+                },
+            ]
+            write(fixture, json.dumps({
+                "arxiv": [arxiv_search_xml],
+                "arxiv_ids": arxiv_ids_xml,
+                "openalex": [{"results": oa_results}],
+                "dois": {
+                    "10.48550/arxiv.2610.55555": {
+                        "id": "https://openalex.org/W_FL",
+                        "display_name": "Fault Localization for Skills",
+                        "publication_year": 2026,
+                        "publication_date": "2026-10-05",
+                        "doi": "https://doi.org/10.48550/arxiv.2610.55555",
+                        "type": "preprint",
+                        "cited_by_count": 99,
+                        "primary_location": {"source": {"display_name": "arXiv", "type": "repository"}},
+                        "authorships": [{"author": {"display_name": "Alice One"}}],
+                    },
+                    "10.48550/arxiv.2602.08234": {
+                        "id": "https://openalex.org/W_RL",
+                        "display_name": "SkillRL Recursive Evolution",
+                        "publication_year": 2026,
+                        "publication_date": "2026-02-09",
+                        "doi": "https://doi.org/10.48550/arxiv.2602.08234",
+                        "type": "preprint",
+                        "cited_by_count": 450,
+                        "primary_location": {"source": {"display_name": "arXiv", "type": "repository"}},
+                        "authorships": [{"author": {"display_name": "Peng Xia"}}],
+                    },
+                    "10.1145/0000bad": {
+                        "id": "https://openalex.org/W_WRONG",
+                        "display_name": "Totally Different Quantum Chemistry Work",
+                        "publication_year": 2026,
+                        "publication_date": "2026-01-01",
+                        "doi": "https://doi.org/10.1145/0000bad",
+                        "type": "article",
+                        "authorships": [{"author": {"display_name": "Someone Else"}}],
+                    },
+                },
+                "rate_limit": {"daily_remaining_usd": 1.0},
+            }))
+
+            self.ok("lit_search.py", "setup", "--openalex-key", "oa_v2_secret_1234",
+                    "--contact-email", "researcher@university.edu", "--check", "--offline-fixture", fixture)
+
+            # 3. harvest auto-enriches OpenAlex-only arXiv records (via DOI fallback) and prints compact TSV
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS / "lit_search.py"), "harvest", "--plan", "-", "--format", "tsv",
+                 "--offline-fixture", fixture],
+                input=json.dumps(v2_plan), capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("auto_enriched_arxiv: 1", proc.stdout)
+            self.assertIn("dropped_queries:", proc.stdout)
+            self.assertIn("ccf_a:main", proc.stdout)
+            self.assertIn("AAAI 2027", proc.stdout)
+            self.assertIn("10.1145/3805712.3808466", proc.stdout)
+            self.assertNotIn("10.48550/arxiv.2610.55555", proc.stdout)
+            self.assertNotIn("10.48550/arxiv.2606.13317", proc.stdout)
+            self.assertNotIn("arXiv preprint", proc.stdout)
+            self.assertNotIn("(CERN European Organization", proc.stdout)
+            sess_path = Path(proc.stdout.splitlines()[0].split(": ", 1)[1].strip())
+            self.assertEqual(
+                proc.stdout.splitlines()[3],
+                "id\tdate\ttier\tvenue\tcites\tscore\teprint\tdoi\ttitle\twarnings",
+            )
+
+            # --no-auto-enrich-arxiv disables automatic enrichment during harvest
+            proc_no = subprocess.run(
+                [sys.executable, str(SCRIPTS / "lit_search.py"), "harvest", "--plan", "-", "--format", "tsv",
+                 "--no-auto-enrich-arxiv", "--offline-fixture", fixture],
+                input=json.dumps(v2_plan), capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_no.returncode, 0, proc_no.stdout + proc_no.stderr)
+            self.assertIn("auto_enriched_arxiv: 0", proc_no.stdout)
+            self.assertNotIn("AAAI 2027", proc_no.stdout)
+
+            # 4. list filters: --keyword-any, --has-eprint, --exclude-hosts, --exclude-non-arxiv-preprints
+            rc_ka, _, out_ka = run("lit_search.py", "list", "--session", sess_path,
+                                   "--keyword-any", "localization,publisher", "--format", "tsv")
+            self.assertEqual(rc_ka, 0, out_ka)
+            self.assertIn("Fault Localization for Skills", out_ka)
+            self.assertIn("Real Publisher Skill Paper", out_ka)
+            self.assertNotIn("Zenodo Note", out_ka)
+
+            rc_he, _, out_he = run("lit_search.py", "list", "--session", sess_path, "--has-eprint", "--format", "tsv")
+            self.assertEqual(rc_he, 0, out_he)
+            self.assertIn("SkillCAT Self-Evolution", out_he)
+            self.assertNotIn("Real Publisher Skill Paper", out_he)
+            self.assertNotIn("ChemRxiv", out_he)
+
+            rc_eh, _, out_eh = run("lit_search.py", "list", "--session", sess_path,
+                                   "--exclude-hosts", "chemrxiv,zenodo", "--format", "tsv")
+            self.assertEqual(rc_eh, 0, out_eh)
+            self.assertNotIn("ChemRxiv", out_eh)
+            self.assertNotIn("Zenodo Note", out_eh)
+            self.assertIn("Real Publisher Skill Paper", out_eh)
+
+            rc_np, _, out_np = run("lit_search.py", "list", "--session", sess_path,
+                                   "--exclude-non-arxiv-preprints", "--format", "tsv")
+            self.assertEqual(rc_np, 0, out_np)
+            self.assertNotIn("ChemRxiv", out_np)
+            self.assertNotIn("Zenodo Note", out_np)
+            self.assertIn("Fault Localization for Skills", out_np)
+            self.assertIn("Real Publisher Skill Paper", out_np)
+            self.assertIn("SkillCAT Self-Evolution", out_np)
+
+            # 5. Scoped resolve --enrich only touches newly added record; --compact hides verified rows
+            res_scoped = self.ok(
+                "lit_search.py", "resolve", "--session", sess_path,
+                "--arxiv-ids", "2602.08234", "--enrich", "--verify-dois", "--compact",
+                "--offline-fixture", fixture,
+            )
+            self.assertEqual(len(res_scoped["added_ids"]), 1)
+            new_id = res_scoped["added_ids"][0]
+            self.assertEqual(res_scoped["enriched_ids"], [new_id])
+            self.assertEqual(res_scoped["enriched_count"], 1)
+            self.assertEqual(res_scoped["doi_checks_summary"].get("mismatch"), 1)
+            self.assertTrue(all(c.get("status") in ("mismatch", "error") for c in res_scoped["doi_checks"]))
+            sess_after = json.loads(sess_path.read_text(encoding="utf-8"))
+            by_title = {r["title"]: r for r in sess_after["records"]}
+            self.assertEqual(by_title["SkillRL Recursive Evolution"]["cited_by_count"], 450)
+            self.assertIsNone(by_title["Fault Localization for Skills"]["cited_by_count"])
+
+            # --enrich-all enriches previously untouched single-source session records too
+            res_all = self.ok(
+                "lit_search.py", "resolve", "--session", sess_path,
+                "--arxiv-ids", "2602.08234", "--enrich-all", "--compact",
+                "--offline-fixture", fixture,
+            )
+            self.assertGreaterEqual(res_all["enriched_count"], 1)
+            sess_after_all = json.loads(sess_path.read_text(encoding="utf-8"))
+            by_title_all = {r["title"]: r for r in sess_after_all["records"]}
+            self.assertEqual(by_title_all["Fault Localization for Skills"]["cited_by_count"], 99)
+
+            # 6. inspect --format brief and inspect --out
+            fl_id = by_title_all["Fault Localization for Skills"]["local_id"]
+            rc_br, _, br_out = run("lit_search.py", "inspect", "--session", sess_path,
+                                   "--ids", fl_id, "--format", "brief", "--max-abstract-chars", "40")
+            self.assertEqual(rc_br, 0, br_out)
+            br_lines = br_out.strip().splitlines()
+            self.assertEqual(len(br_lines), 3, br_out)
+            self.assertIn(f"[{fl_id}] Fault Localization for Skills", br_lines[0])
+            self.assertIn("et al.", br_lines[1])
+            self.assertNotIn("10.48550/arxiv.", br_lines[1])
+            self.assertTrue(br_lines[2].startswith("  Abs: "))
+            self.assertIn("...", br_lines[2])
+
+            md_file = self.tmp / "out_inspect.md"
+            out_meta = self.ok("lit_search.py", "inspect", "--session", sess_path,
+                               "--ids", f"{fl_id},{new_id}", "--format", "markdown", "--out", md_file)
+            self.assertTrue(out_meta["written"])
+            self.assertEqual(out_meta["count"], 2)
+            self.assertEqual(out_meta["format"], "markdown")
+            self.assertGreater(out_meta["bytes"], 0)
+            written_md = md_file.read_text(encoding="utf-8")
+            self.assertIn("Fault Localization for Skills", written_md)
+            self.assertIn("SkillRL Recursive Evolution", written_md)
+        finally:
+            if old_cfg is None:
+                os.environ.pop(_common.USER_CONFIG_ENV, None)
+            else:
+                os.environ[_common.USER_CONFIG_ENV] = old_cfg
+            if old_key is not None:
+                os.environ[_common.OPENALEX_API_KEY_ENV] = old_key
+            if old_email is not None:
+                os.environ[_common.CONTACT_EMAIL_ENV] = old_email
+            if old_mailto is not None:
+                os.environ[_common.CROSSREF_MAILTO_ENV] = old_mailto
+            if old_sdir is None:
+                os.environ.pop(lit_search._SESSION_DIR_ENV, None)
+            else:
+                os.environ[lit_search._SESSION_DIR_ENV] = old_sdir
+
 
 class TestGatesAndRuns(Base):
     def test_gate_chain_approval_notes_and_locks(self) -> None:

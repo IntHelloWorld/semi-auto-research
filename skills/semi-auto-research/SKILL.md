@@ -29,8 +29,9 @@ description: >-
    language; narrative docs follow `languages.docs`, the paper follows `languages.paper`.
 7. **Local first.** Use [remote-execution.md](references/remote-execution.md) only when the user asks.
 8. **Literature setup gate.** Any literature search (Stage 01 or standalone) MUST begin with
-   `lit_search.py check`. If either the OpenAlex API key or the CrossRef Polite Pool `contact_email` is missing or
-   invalid, halt immediately and ask the user to configure both
+   `lit_search.py check` (read-only; see [lit-search.md](references/lit-search.md) for schema, limits, venue tiers,
+   and flags — no need to inspect scripts). If either the OpenAlex API key or the CrossRef Polite Pool
+   `contact_email` is missing or invalid, halt immediately and ask the user to configure both
    (`lit_search.py setup --openalex-key <KEY> --contact-email <EMAIL>`) before running any search (never bypass via
    arXiv-only or web search first).
 
@@ -63,7 +64,7 @@ description: >-
 | `status.py` | Dashboard and recommended next action. |
 | `init_repo.py` | Scaffold a repository (never overwrites existing files). |
 | `new_version.py` | Pass a gate (`--approve-current`) or create the next version (`--reason` when superseding). |
-| `lit_search.py` | Script-first literature pipeline (`check`, `setup [--check]`, `harvest [--format tsv]`, `list`, `resolve [--enrich --verify-dois]`, `inspect [--max-abstract-chars]`, `export-bib`) across parallel arXiv + OpenAlex (with batch DOI lookup, CrossRef Polite Pool fallback/enrichment, repository/artifact filtering, CCF-A/top-AI tagging, DOI mismatch checks, temp sessions, and an unbypassable OpenAlex + contact-email setup gate; legacy flags preserved). |
+| `lit_search.py` | Script-first literature pipeline ([lit-search.md](references/lit-search.md)): `check` (read-only), `setup [--check]`, `harvest [--format tsv] [--no-auto-enrich-arxiv]`, `list [--keyword-any] [--exclude-non-arxiv-preprints]`, `resolve [--enrich|--enrich-all] [--verify-dois] [--compact]`, `inspect [--format brief\|markdown\|json] [--out]`, `export-bib`. Parallel arXiv + OpenAlex, auto arXiv `id_list` comment enrichment, CrossRef Polite Pool fallback, artifact filtering, CCF-A/top-AI tagging, DOI mismatch checks, and OpenAlex + contact-email setup gate. |
 | `verify_bib.py` | BibTeX syntax, duplicates, provenance, locators; `--online` re-checks titles via DOI/arXiv. |
 | `register_run.py` | Record a run, auto-evaluate circuit breakers, hash artifacts, enforce retry/dirty/freeze rules. |
 | `validate_contract.py` | Stage contracts, approval locks, citations, traceability, macro freshness. |

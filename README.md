@@ -14,13 +14,17 @@ software engineering. The skill lives in [`skills/semi-auto-research/`](skills/s
 - **A tidy research repository**: six top-level directories. Heavy data and per-run outputs live in git-ignored
   `artifacts/`. Hygiene audits are `.gitignore`-aware.
 - **Traceable papers**: citations come from a script-first `lit_search.py` subcommand pipeline (`check`, `setup`,
-  `harvest`, `list`, `resolve`, `inspect`, `export-bib`) across parallel arXiv + OpenAlex, batch DOI lookup with
-  CrossRef Polite Pool fallback/enrichment, and bounded harness web search—gated by mandatory local setup of both a
-  free OpenAlex API key (`OPENALEX_API_KEY`) and a real contact email (`SEMI_AUTO_RESEARCH_CONTACT_EMAIL`) via
-  `lit_search.py setup --check`, with built-in CCF-A/top-AI venue tagging (`assets/venues.json` + DOI inference),
-  repository/artifact filtering, compact TSV views, temp-directory sessions, and DOI-title mismatch detection. All
-  citations need provenance and a locator (re-verified online concurrently via OpenAlex/CrossRef/arXiv), and paper
-  numbers come from registered runs through generated LaTeX macros.
+  `harvest`, `list`, `resolve`, `inspect`, `export-bib`; documented in
+  [`references/lit-search.md`](skills/semi-auto-research/references/lit-search.md)) across parallel arXiv + OpenAlex
+  with automatic single-batch arXiv `id_list` comment/date enrichment, configurable core sorts and dropped-query
+  reporting, batch DOI lookup with CrossRef Polite Pool fallback/enrichment, and bounded harness web search—gated by
+  mandatory local setup of both a free OpenAlex API key (`OPENALEX_API_KEY`) and a real contact email
+  (`SEMI_AUTO_RESEARCH_CONTACT_EMAIL`) via `lit_search.py setup --check`, with built-in CCF-A/top-AI venue tagging
+  (`assets/venues.json` + DOI inference), repository/artifact filtering, multi-keyword and host/preprint `list`
+  filters, compact TSV views, scoped `resolve --enrich` with `--compact` summaries, `inspect --format brief` and
+  `--out`, temp-directory sessions, and DOI-title mismatch detection. All citations need provenance and a locator
+  (re-verified online concurrently via OpenAlex/CrossRef/arXiv), and paper numbers come from registered runs through
+  generated LaTeX macros.
 
 ```text
 <repo>/  research_state.json  docs/{ideation,plans}/vN/  src/  third_party/
