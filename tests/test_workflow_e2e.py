@@ -16,6 +16,7 @@ SCRIPTS = ROOT / "skills" / "semi-auto-research" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import _common  # noqa: E402
+import _lit_corpus  # noqa: E402
 import lit_search  # noqa: E402
 import verify_bib  # noqa: E402
 
@@ -791,6 +792,294 @@ class TestCore(Base):
             exp_dup = self.ok("lit_search.py", "export-bib", "--session", sess_path, "--ids", sb["local_id"],
                               "--out-bib", bib_out, "--append")
             self.assertEqual((exp_dup["exported_count"], exp_dup["skipped_duplicates"]), (0, 1))
+        finally:
+            if old_cfg is None:
+                os.environ.pop(_common.USER_CONFIG_ENV, None)
+            else:
+                os.environ[_common.USER_CONFIG_ENV] = old_cfg
+            if old_key is not None:
+                os.environ[_common.OPENALEX_API_KEY_ENV] = old_key
+            if old_email is not None:
+                os.environ[_common.CONTACT_EMAIL_ENV] = old_email
+            if old_mailto is not None:
+                os.environ[_common.CROSSREF_MAILTO_ENV] = old_mailto
+            if old_sdir is None:
+                os.environ.pop(lit_search._SESSION_DIR_ENV, None)
+            else:
+                os.environ[lit_search._SESSION_DIR_ENV] = old_sdir
+
+    def test_lit_search_quality_and_efficiency_regressions(self) -> None:
+        cfg_file = self.tmp / "reg_config.json"
+        session_dir = self.tmp / "reg_sessions"
+        old_cfg = os.environ.get(_common.USER_CONFIG_ENV)
+        old_key = os.environ.pop(_common.OPENALEX_API_KEY_ENV, None)
+        old_email = os.environ.pop(_common.CONTACT_EMAIL_ENV, None)
+        old_mailto = os.environ.pop(_common.CROSSREF_MAILTO_ENV, None)
+        old_sdir = os.environ.get(lit_search._SESSION_DIR_ENV)
+        os.environ[_common.USER_CONFIG_ENV] = str(cfg_file)
+        os.environ[lit_search._SESSION_DIR_ENV] = str(session_dir)
+        try:
+            catalog = lit_search._load_venue_catalog()
+
+            # 1. Preprint/repository and artifact classification
+            for repo_venue in ("SSRN Electronic Journal", "Figshare", "Preprints.org", "ChemRxiv"):
+                rec = lit_search._classify_venue(
+                    lit_search._rec("openalex", "W1", "misc", "Actual Survey Paper", ["Alice Lee"], "2026",
+                                    repo_venue, source_type="repository"),
+                    catalog,
+                )
+                self.assertEqual((rec["venue_tier"], rec["venue_status"]), ("preprint", "preprint"), repo_venue)
+            art = lit_search._classify_venue(
+                lit_search._rec("openalex", "W2", "inproceedings",
+                                "Replication package of Skill Maintenance Study",
+                                ["Anonymous Authors Anonymous Authors"], "2026",
+                                "Zenodo (CERN European Organization for Nuclear Research)",
+                                doi="10.5281/zenodo.25584216", work_type="conference-paper", source_type="repository"),
+                catalog,
+            )
+            self.assertEqual(art["authors"], [])
+            self.assertEqual((art["venue_tier"], art["venue_status"]), ("preprint", "artifact"))
+
+            # 2. Venue aliases, DOI inference, plural tracks, and SEIS
+            acl_rec = lit_search._classify_venue(
+                lit_search._rec("openalex", "W3", "inproceedings", "SAGE Skill Library",
+                                ["Association for Computational Linguistics 2026", "Lin Lee Cheong"],
+                                "2026", "Proceedings of the conference - Association for Computational Linguistics. Meeting",
+                                doi="10.18653/v1/2026.acl-long.69", work_type="conference-paper"),
+                catalog,
+            )
+            self.assertEqual((acl_rec["venue_tier"], acl_rec["venue_status"], acl_rec["canonical_venue"], acl_rec["venue_year"]),
+                             ("ccf_a", "accepted_main", "ACL 2026", "2026"))
+            self.assertEqual(acl_rec["authors"], ["Lin Lee Cheong"])
+
+            mm_rec = lit_search._classify_venue(
+                lit_search._rec("openalex", "W4", "inproceedings", "SPyCE", ["Ru Zhang"], "2026",
+                                "ACM International Conference on Multimedia (ACM MM)"),
+                catalog,
+            )
+            self.assertEqual((mm_rec["venue_tier"], mm_rec["venue_status"], mm_rec["canonical_venue"]),
+                             ("ccf_a", "accepted_main", "ACM MM 2026"))
+
+            for comment, exp_tier, exp_status in (
+                ("Accepted to EMNLP 2026 System Demonstrations.", "top_ai", "accepted_other_track"),
+                ("Accepted to AgenticAI4HPC 2026 (SC26 Workshops). 10 pages", "other_peer_reviewed", "accepted_workshop"),
+                ("Accepted at the ICSE 2027 Software Engineering in Society (SEIS) track.", "ccf_a", "accepted_other_track"),
+            ):
+                rec = lit_search._classify_venue(
+                    lit_search._rec("arxiv", "2612.1", "misc", "Track Test", ["A B"], "2026",
+                                    "arXiv preprint", eprint="2612.11111", comment=comment),
+                    catalog,
+                )
+                self.assertEqual((rec["venue_tier"], rec["venue_status"]), (exp_tier, exp_status), comment)
+
+            # 3. Placeholder date never overwrites exact date, and exact date replaces placeholder
+            a_rec = {"source": "arxiv", "id": "2605.18401", "sources": ["arxiv"], "source_ids": {"arxiv": "2605.18401"},
+                     "venue": "arXiv preprint", "entry_type": "misc", "authors": ["Hongyi Liu"],
+                     "summary": "Abs", "comment": "", "categories": ["cs.SE"], "eprint": "2605.18401",
+                     "published": "2026-05-18", "year": "2026", "doi": "", "url": "", "warnings": [], "rejected_doi": ""}
+            oa_inc = lit_search._rec("openalex", "W99", "inproceedings", "SkillsVote", ["Hongyi Liu"], "2026",
+                                     "EMNLP", doi="10.18653/2026.emnlp-main.281", eprint="2605.18401",
+                                     published="2026-01-01", work_type="conference-paper", source_type="conference")
+            _lit_corpus._merge_two(a_rec, oa_inc)
+            self.assertEqual(a_rec["published"], "2026-05-18")
+            self.assertEqual(a_rec["entry_type"], "inproceedings")
+
+            oa_first = {"source": "openalex", "id": "W99", "sources": ["openalex"], "source_ids": {"openalex": "W99"},
+                        "venue": "EMNLP", "entry_type": "inproceedings", "authors": ["Hongyi Liu"],
+                        "summary": "", "comment": "", "categories": [], "eprint": "2605.18401",
+                        "published": "2026-01-01", "year": "2026", "doi": "10.18653/2026.emnlp-main.281",
+                        "url": "", "warnings": [], "rejected_doi": ""}
+            arx_inc = lit_search._rec("arxiv", "2605.18401", "misc", "SkillsVote", ["Hongyi Liu"], "2026",
+                                      "arXiv preprint", eprint="2605.18401", published="2026-05-18",
+                                      comment="Accepted to EMNLP 2026")
+            _lit_corpus._merge_two(oa_first, arx_inc)
+            self.assertEqual(oa_first["published"], "2026-05-18")
+
+            # 4. arXiv boolean builder and facet-scoped venue_comment sweep
+            self.assertEqual(
+                lit_search._build_arxiv_query('"agent skill" (repair OR defect)', "all", ["cs.SE"]),
+                '(all:"agent skill" AND (all:repair OR all:defect)) AND (cat:cs.SE)',
+            )
+            compiled = _lit_corpus._compile_plan_queries({
+                "facets": {"target": ["agent skill"], "actions": ["defect", "repair"]},
+                "venue_tiers": ["ccf_a"],
+            })
+            vc = next(s["query"] for s in compiled["arxiv"] if s["tag"] == "venue_comment")
+            self.assertIn("(all:defect OR all:repair)", vc)
+            self.assertIn("co:SIGIR", vc)
+            self.assertIn("co:KDD", vc)
+
+            # 5. One-shot setup --check, artifact filtering, TSV harvest/list, CrossRef venue enrichment,
+            #    self-arXiv DOI skip, cross-source enrich, and markdown abstract truncation
+            fixture = self.tmp / "reg_fixture.json"
+            arxiv_xml = (
+                '<?xml version="1.0"?>'
+                '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">'
+                "<entry>"
+                "<id>http://arxiv.org/abs/2611.26256v1</id>"
+                "<published>2026-11-19T00:00:00Z</published>"
+                "<title>SkillBridge Cross-OS Repair</title>"
+                "<summary>One two three four five six seven eight nine ten eleven twelve.</summary>"
+                "<arxiv:comment>Accepted at ICSE 2027</arxiv:comment>"
+                "<arxiv:doi>10.48550/arxiv.2611.26256</arxiv:doi>"
+                '<category term="cs.SE"/>'
+                "<author><name>Anjie Xu</name></author>"
+                "</entry>"
+                "<entry>"
+                "<id>http://arxiv.org/abs/2610.99999v1</id>"
+                "<published>2026-10-10T00:00:00Z</published>"
+                "<title>Mismatched Self-Looking ArXiv DOI Paper</title>"
+                "<summary>Bad DOI pointing to a different arXiv paper.</summary>"
+                "<arxiv:doi>10.48550/arxiv.9999.99999</arxiv:doi>"
+                '<category term="cs.SE"/>'
+                "<author><name>Test Author</name></author>"
+                "</entry>"
+                "</feed>"
+            )
+            arxiv_ids_xml = (
+                '<?xml version="1.0"?>'
+                '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">'
+                "<entry>"
+                "<id>http://arxiv.org/abs/2604.08618v1</id>"
+                "<published>2026-04-09T00:00:00Z</published>"
+                "<title>SkillForge Cloud Support</title>"
+                "<summary>Domain-specific self-evolving skills.</summary>"
+                "<arxiv:comment>Accepted at SIGIR 2026</arxiv:comment>"
+                '<category term="cs.IR"/>'
+                "<author><name>Xingyan Liu</name></author>"
+                "</entry>"
+                "</feed>"
+            )
+            oa_results = [
+                {
+                    "id": "https://openalex.org/W_Z",
+                    "display_name": "Replication package of Agent Skill Study",
+                    "publication_year": 2026,
+                    "publication_date": "2026-12-24",
+                    "doi": "https://doi.org/10.5281/zenodo.99999",
+                    "type": "conference-paper",
+                    "primary_location": {"source": {"display_name": "Zenodo (CERN European Organization for Nuclear Research)", "type": "repository"}},
+                    "authorships": [{"author": {"display_name": "Anonymous Authors Anonymous Authors"}}],
+                },
+                {
+                    "id": "https://openalex.org/W_SF",
+                    "display_name": "SkillForge Cloud Support",
+                    "publication_year": 2026,
+                    "publication_date": "2026-01-01",
+                    "doi": "https://doi.org/10.1145/3805712",
+                    "type": "conference-paper",
+                    "cited_by_count": 73,
+                    "primary_location": {
+                        "source": {"display_name": "SIGIR", "type": "conference"},
+                        "landing_page_url": "https://arxiv.org/abs/2604.08618",
+                    },
+                    "authorships": [{"author": {"display_name": "Xingyan Liu"}}],
+                },
+                {
+                    "id": "https://openalex.org/W_CE",
+                    "display_name": "CoEvoSkills Verification",
+                    "publication_year": 2026,
+                    "publication_date": "2026-01-01",
+                    "doi": "https://doi.org/10.52202/087202-0351",
+                    "type": "conference-paper",
+                    "cited_by_count": 12,
+                    "primary_location": {"source": None},
+                    "authorships": [{"author": {"display_name": "Hanrong Zhang"}}],
+                },
+            ]
+            write(fixture, json.dumps({
+                "arxiv": [arxiv_xml],
+                "arxiv_ids": arxiv_ids_xml,
+                "openalex": [oa_results and {"results": oa_results}],
+                "dois": {
+                    "10.48550/arxiv.2611.26256": {
+                        "id": "https://openalex.org/W_SB",
+                        "display_name": "SkillBridge Cross-OS Repair",
+                        "publication_year": 2026,
+                        "publication_date": "2026-11-19",
+                        "doi": "https://doi.org/10.48550/arxiv.2611.26256",
+                        "type": "preprint",
+                        "cited_by_count": 5,
+                        "primary_location": {"source": {"display_name": "arXiv", "type": "repository"}},
+                        "authorships": [{"author": {"display_name": "Anjie Xu"}}],
+                    },
+                    "10.48550/arxiv.9999.99999": {
+                        "id": "https://openalex.org/W_OTHER",
+                        "display_name": "Completely Unrelated Quantum Physics Paper",
+                        "publication_year": 2026,
+                        "publication_date": "2026-02-02",
+                        "doi": "https://doi.org/10.48550/arxiv.9999.99999",
+                        "type": "preprint",
+                        "authorships": [{"author": {"display_name": "Other Person"}}],
+                    },
+                    "10.52202/087202-0351": oa_results[2],
+                },
+                "crossref_dois": {
+                    "10.52202/087202-0351": {
+                        "message": {
+                            "DOI": "10.52202/087202-0351",
+                            "title": ["CoEvoSkills Verification"],
+                            "author": [{"given": "Hanrong", "family": "Zhang"}],
+                            "published-print": {"date-parts": [[2026, 10]]},
+                            "container-title": ["Third Annual Conference on Language Modeling (COLM 2026)"],
+                            "type": "proceedings-article",
+                        }
+                    }
+                },
+                "rate_limit": {"daily_remaining_usd": 1.0},
+            }))
+
+            s_res = self.ok("lit_search.py", "setup", "--openalex-key", "oa_reg_secret_1234",
+                            "--contact-email", "researcher@university.edu", "--check", "--offline-fixture", fixture)
+            self.assertTrue(s_res["ready_for_harvest"])
+            self.assertEqual(s_res["rate_limit"]["daily_remaining_usd"], 1.0)
+
+            plan_str = json.dumps({
+                "topic": "regression-test",
+                "facets": {"target": ["skill"], "actions": ["repair"]},
+                "year_from": 2026, "year_to": 2026,
+                "per_query_limit": 10,
+            })
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS / "lit_search.py"), "harvest", "--plan", "-", "--format", "tsv",
+                 "--offline-fixture", fixture],
+                input=plan_str, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("# session_path: ", proc.stdout)
+            self.assertIn("filtered_artifacts: 1", proc.stdout)
+            self.assertNotIn("Replication package", proc.stdout)
+            sess_path = Path(proc.stdout.splitlines()[0].split(": ", 1)[1].strip())
+
+            # list filters by tier and keyword in TSV mode
+            rc_list, _, list_out = run("lit_search.py", "list", "--session", sess_path, "--tier", "ccf_a",
+                                       "--keyword", "skillforge", "--format", "tsv")
+            self.assertEqual(rc_list, 0, list_out)
+            self.assertIn("SkillForge Cloud Support", list_out)
+            self.assertNotIn("CoEvoSkills", list_out)
+
+            # resolve --enrich --verify-dois: self-arXiv skips HTTP, wrong arXiv DOI caught,
+            # CoEvoSkills gains COLM 2026 from CrossRef, SkillBridge gains citations, SkillForge gets exact date + comment
+            res = self.ok("lit_search.py", "resolve", "--session", sess_path, "--enrich", "--verify-dois",
+                          "--offline-fixture", fixture)
+            by_doi = {c.get("doi"): c for c in res["doi_checks"]}
+            self.assertEqual(by_doi["10.48550/arxiv.2611.26256"]["source"], "arxiv_self_doi")
+            self.assertEqual(by_doi["10.48550/arxiv.9999.99999"]["status"], "mismatch")
+
+            sess_data = json.loads(sess_path.read_text(encoding="utf-8"))
+            by_title = {r["title"]: r for r in sess_data["records"]}
+            self.assertEqual(by_title["SkillBridge Cross-OS Repair"]["cited_by_count"], 5)
+            self.assertEqual(by_title["SkillForge Cloud Support"]["published"], "2026-04-09")
+            self.assertEqual(by_title["SkillForge Cloud Support"]["comment"], "Accepted at SIGIR 2026")
+            self.assertEqual(by_title["CoEvoSkills Verification"]["canonical_venue"], "COLM 2026")
+            self.assertEqual(by_title["CoEvoSkills Verification"]["venue_tier"], "top_ai")
+
+            sb_id = by_title["SkillBridge Cross-OS Repair"]["local_id"]
+            rc_md, _, md_out = run("lit_search.py", "inspect", "--session", sess_path, "--ids", sb_id,
+                                   "--format", "markdown", "--max-abstract-chars", "25")
+            self.assertEqual(rc_md, 0, md_out)
+            self.assertIn("...", md_out)
+            self.assertNotIn("eleven twelve", md_out)
         finally:
             if old_cfg is None:
                 os.environ.pop(_common.USER_CONFIG_ENV, None)

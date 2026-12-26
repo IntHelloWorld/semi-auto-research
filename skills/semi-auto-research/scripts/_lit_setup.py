@@ -79,23 +79,27 @@ def _handle_set_openalex_key(raw_key: str) -> dict[str, Any]:
     return {"ok": True, "action": "set_openalex_key", "config_path": path.as_posix(), "masked_key": mask_secret(key)}
 
 
-def _handle_setup(raw_key: str | None, raw_email: str | None) -> dict[str, Any]:
-    if raw_key is None and raw_email is None:
+def _handle_setup(raw_key: str | None, raw_email: str | None, check: bool = False,
+                  timeout: int = 15, fixture: dict[str, Any] | None = None) -> dict[str, Any]:
+    if raw_key is None and raw_email is None and not check:
         raise ValueError("Provide --openalex-key and/or --contact-email")
     cfg = load_user_config()
+    changed = False
     if raw_key is not None:
         key = (raw_key or (getpass.getpass("OpenAlex API key: ") if sys.stdin.isatty() else sys.stdin.readline())).strip()
         if not key:
             raise ValueError("OpenAlex API key cannot be empty")
         cfg["openalex_api_key"] = key
+        changed = True
     if raw_email is not None:
         email = (raw_email or (input("Contact email (CrossRef Polite Pool): ") if sys.stdin.isatty() else sys.stdin.readline())).strip()
         if not is_valid_contact_email(email):
             raise ValueError(f"Invalid or placeholder contact email '{email}'. Provide a real email address (not example.org).")
         cfg["contact_email"] = email
-    path = save_user_config(cfg)
+        changed = True
+    path = save_user_config(cfg) if changed else user_config_path()
     gate = _check_initial_gate()
-    return {
+    result: dict[str, Any] = {
         "ok": True, "action": "setup", "config_path": path.as_posix(),
         "openalex_key_configured": bool(gate["key"]),
         "masked_key": mask_secret(gate["key"]) if gate["key"] else "",
@@ -104,6 +108,14 @@ def _handle_setup(raw_key: str | None, raw_email: str | None) -> dict[str, Any]:
         "ready_for_harvest": not gate["missing"],
         "missing_requirements": gate["missing"],
     }
+    if check:
+        chk = _handle_check_pipeline(None, None, timeout, fixture)
+        result["ok"] = bool(chk.get("ok"))
+        result["ready_for_harvest"] = bool(chk.get("ready_for_harvest"))
+        result["missing_requirements"] = chk.get("missing_requirements", [])
+        result["rate_limit"] = chk.get("rate_limit")
+        result["check_result"] = chk
+    return result
 
 
 def _handle_check_openalex(explicit_key: str | None, timeout: int, fixture: dict[str, Any] | None) -> dict[str, Any]:

@@ -2,28 +2,36 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import os
 import re
 import tempfile
 import time
+import urllib.error
 from pathlib import Path
 from typing import Any
 
 from _common import load_json, now_utc_iso, write_text_atomic
 from _lit_sources import (
+    _CROSSREF_VENUE_TITLE_THRESHOLD,
     _ascii,
+    _batch_fetch_openalex_by_dois,
+    _clean_authors,
     _collapse,
+    _fetch_arxiv_ids,
+    _fetch_crossref_doi,
     _load_json_arg,
     _norm_title,
+    _normalize_arxiv_id,
     _normalize_doi,
     _rec,
     _resolve_single_doi,
     _split_csv,
     _title_ratio,
 )
-from _lit_venues import _DEFAULT_COMMENT_VENUES, _PREPRINT_VENUES, _classify_venue
+from _lit_venues import _DEFAULT_COMMENT_VENUES, _classify_venue, _is_preprint_venue
 from verify_bib import parse_bib_file
 
 _PROVENANCE_PRIORITY = ("openalex", "crossref", "arxiv", "web_search", "doi", "user_provided")
@@ -36,8 +44,15 @@ _TIER_SCORE = {
     ("ccf_a", "accepted_main"): 4.0,
     ("top_ai", "accepted_main"): 3.5,
     ("custom", "accepted_main"): 3.0,
+    ("ccf_a", "accepted_other_track"): 2.5,
+    ("ccf_a", "accepted_workshop"): 2.0,
+    ("top_ai", "accepted_other_track"): 2.0,
+    ("top_ai", "accepted_workshop"): 1.5,
     ("other_peer_reviewed", "accepted_main"): 1.5,
+    ("preprint", "preprint"): 0.5,
+    ("preprint", "under_review"): 0.5,
 }
+_ARXIV_SELF_DOI_PREFIX = "10.48550/arxiv."
 
 
 # ---------------------------------------------------------------- BibTeX helpers
@@ -140,6 +155,18 @@ def _find_merge_target(incoming: dict[str, Any], records: list[dict[str, Any]]) 
     return next((idx for idx, cur in enumerate(records) if inc_norm and _norm_title(cur.get("title") or "") == inc_norm), None)
 
 
+def _is_placeholder_date(date_str: str) -> bool:
+    return bool(date_str) and len(date_str) == 10 and date_str.endswith("-01-01")
+
+
+def _is_self_arxiv_doi(rec: dict[str, Any], doi: str) -> bool:
+    norm_doi = (doi or "").strip().lower()
+    eprint = _normalize_arxiv_id(str(rec.get("eprint") or ""))
+    if not eprint or not norm_doi.startswith(_ARXIV_SELF_DOI_PREFIX):
+        return False
+    return _normalize_arxiv_id(norm_doi[len(_ARXIV_SELF_DOI_PREFIX):]) == eprint
+
+
 def _merge_two(cur: dict[str, Any], inc: dict[str, Any]) -> bool:
     before = json.dumps(cur, sort_keys=True, ensure_ascii=False)
     src = inc.get("source") or ""
@@ -149,16 +176,32 @@ def _merge_two(cur: dict[str, Any], inc: dict[str, Any]) -> bool:
         cur["source_ids"][src] = inc["id"]
 
     inc_venue = _collapse(inc.get("venue") or "")
-    if inc_venue and inc_venue.lower() not in _PREPRINT_VENUES and (
-        _collapse(cur.get("venue") or "").lower() in _PREPRINT_VENUES or src in _OFFICIAL_SOURCES
-    ):
+    cur_venue = _collapse(cur.get("venue") or "")
+    inc_src_type = str(inc.get("source_type") or "").lower()
+    cur_src_type = str(cur.get("source_type") or "").lower()
+    inc_is_pre = _is_preprint_venue(inc_venue, inc_src_type)
+    cur_is_pre = _is_preprint_venue(cur_venue, cur_src_type)
+    if inc_venue and not inc_is_pre and (cur_is_pre or src in _OFFICIAL_SOURCES):
         cur["venue"] = inc_venue
+        if inc_src_type:
+            cur["source_type"] = inc_src_type
+    elif not cur_src_type and inc_src_type:
+        cur["source_type"] = inc_src_type
+    if inc.get("work_type") and (not cur.get("work_type") or src in _OFFICIAL_SOURCES):
+        cur["work_type"] = inc["work_type"]
+
     if inc.get("entry_type") in ("inproceedings", "article") and (
-        cur.get("entry_type") not in ("inproceedings", "article") or src in _OFFICIAL_SOURCES
+        cur.get("entry_type") not in ("inproceedings", "article") or (src in _OFFICIAL_SOURCES and not inc_is_pre)
     ):
         cur["entry_type"] = inc["entry_type"]
-    if len(inc.get("authors") or []) > len(cur.get("authors") or []):
-        cur["authors"] = list(inc["authors"])
+
+    cur_authors = _clean_authors(cur.get("authors") or [])
+    inc_authors = _clean_authors(inc.get("authors") or [])
+    if len(inc_authors) > len(cur_authors):
+        cur["authors"] = inc_authors
+    else:
+        cur["authors"] = cur_authors
+
     if len(inc.get("summary") or "") > len(cur.get("summary") or ""):
         cur["summary"] = inc["summary"]
     if len(inc.get("comment") or "") > len(cur.get("comment") or ""):
@@ -171,9 +214,19 @@ def _merge_two(cur: dict[str, Any], inc: dict[str, Any]) -> bool:
     if isinstance(inc.get("cited_by_count"), int):
         cur_cites = cur.get("cited_by_count")
         cur["cited_by_count"] = max(cur_cites, inc["cited_by_count"]) if isinstance(cur_cites, int) else inc["cited_by_count"]
-    if inc.get("published") and (not cur.get("published") or len(inc["published"]) > len(cur["published"]) or
-                                 (len(inc["published"]) == len(cur["published"]) and inc["published"] < cur["published"])):
-        cur["published"] = inc["published"]
+
+    inc_pub = str(inc.get("published") or "")
+    cur_pub = str(cur.get("published") or "")
+    if inc_pub:
+        if not cur_pub:
+            cur["published"] = inc_pub
+        elif _is_placeholder_date(cur_pub) and not _is_placeholder_date(inc_pub) and len(inc_pub) >= 7:
+            cur["published"] = inc_pub
+        elif _is_placeholder_date(inc_pub) and not _is_placeholder_date(cur_pub):
+            pass
+        elif len(inc_pub) > len(cur_pub) or (len(inc_pub) == len(cur_pub) and inc_pub < cur_pub):
+            cur["published"] = inc_pub
+
     if inc.get("year") and (not cur.get("year") or src in _OFFICIAL_SOURCES):
         cur["year"] = inc["year"]
 
@@ -218,22 +271,8 @@ def _merge_into_records(records: list[dict[str, Any]], incoming: list[dict[str, 
     return records, added, updated
 
 
-def _verify_record_doi(rec: dict[str, Any], key: str | None, timeout: int, fixture: dict[str, Any] | None,
-                       catalog: list[dict[str, Any]], contact_email: str | None = None) -> dict[str, Any]:
-    doi = _normalize_doi(rec.get("doi") or "") if rec.get("doi") else ""
-    if not doi:
-        return {"local_id": rec.get("local_id"), "status": "no_doi"}
-    if rec.get("doi_verified") == "verified":
-        return {"local_id": rec.get("local_id"), "doi": doi, "status": "already_verified"}
-    try:
-        resolved, oa_err = _resolve_single_doi(doi, key, timeout, fixture, contact_email=contact_email)
-    except ValueError as exc:
-        msg = f"doi_check_failed ({doi}): {exc}"
-        if msg not in rec["warnings"]:
-            rec["warnings"].append(msg)
-        return {"local_id": rec.get("local_id"), "doi": doi, "status": "error", "error": str(exc)}
-
-    remote = resolved[0]
+def _apply_doi_check(rec: dict[str, Any], doi: str, remote: dict[str, Any],
+                     catalog: list[dict[str, Any]], fallback_note: str | None = None) -> dict[str, Any]:
     ratio = _title_ratio(remote.get("title") or "", rec.get("title") or "")
     if ratio < _DOI_VERIFY_THRESHOLD:
         rec["rejected_doi"], rec["doi"], rec["doi_verified"] = doi, "", "mismatch"
@@ -251,14 +290,215 @@ def _verify_record_doi(rec: dict[str, Any], key: str | None, timeout: int, fixtu
     _classify_venue(rec, catalog)
     res: dict[str, Any] = {"local_id": rec.get("local_id"), "doi": doi, "status": "verified",
                            "similarity": round(ratio, 3), "source": remote.get("source")}
-    if oa_err and remote.get("source") == "crossref":
-        res["fallback_note"] = "resolved_via_crossref"
+    if fallback_note and remote.get("source") == "crossref":
+        res["fallback_note"] = fallback_note
     return res
+
+
+def _verify_record_doi(rec: dict[str, Any], key: str | None, timeout: int, fixture: dict[str, Any] | None,
+                       catalog: list[dict[str, Any]], contact_email: str | None = None) -> dict[str, Any]:
+    doi = _normalize_doi(rec.get("doi") or "") if rec.get("doi") else ""
+    if not doi:
+        return {"local_id": rec.get("local_id"), "status": "no_doi"}
+    if rec.get("doi_verified") == "verified":
+        return {"local_id": rec.get("local_id"), "doi": doi, "status": "already_verified"}
+    sources = set(rec.get("sources") or ([rec["source"]] if rec.get("source") else []))
+    if _is_self_arxiv_doi(rec, doi) and bool({"arxiv", "openalex"} & sources):
+        rec["doi_verified"] = "verified"
+        return {"local_id": rec.get("local_id"), "doi": doi, "status": "verified",
+                "similarity": 1.0, "source": "arxiv_self_doi"}
+    try:
+        resolved, oa_err = _resolve_single_doi(doi, key, timeout, fixture, contact_email=contact_email)
+    except ValueError as exc:
+        msg = f"doi_check_failed ({doi}): {exc}"
+        if msg not in rec["warnings"]:
+            rec["warnings"].append(msg)
+        return {"local_id": rec.get("local_id"), "doi": doi, "status": "error", "error": str(exc)}
+    return _apply_doi_check(rec, doi, resolved[0], catalog, "resolved_via_crossref" if oa_err else None)
+
+
+def _resolve_dois_batch(dois: list[str], key: str | None, timeout: int, fixture: dict[str, Any] | None,
+                        contact_email: str | None = None) -> tuple[dict[str, dict[str, Any]], dict[str, str], str | None]:
+    """Batch-resolve DOIs via OpenAlex, enriching empty venues or misses concurrently via CrossRef."""
+    norm_dois = list(dict.fromkeys(_normalize_doi(d) for d in dois if _normalize_doi(d)))
+    if not norm_dois:
+        return {}, {}, None
+    if fixture is not None or len(norm_dois) == 1:
+        out: dict[str, dict[str, Any]] = {}
+        errs: dict[str, str] = {}
+        for nd in norm_dois:
+            try:
+                resolved, _ = _resolve_single_doi(nd, key, timeout, fixture, contact_email=contact_email)
+                out[nd.lower()] = resolved[0]
+            except ValueError as exc:
+                errs[nd.lower()] = str(exc)
+        return out, errs, None
+
+    oa_map, batch_err = _batch_fetch_openalex_by_dois(norm_dois, key, timeout, None, contact_email=contact_email)
+    cr_needed = [
+        nd for nd in norm_dois
+        if nd.lower() not in oa_map
+        or (not nd.lower().startswith(_ARXIV_SELF_DOI_PREFIX) and not _collapse(oa_map[nd.lower()].get("venue") or ""))
+    ]
+    cr_map: dict[str, dict[str, Any]] = {}
+    cr_errs: dict[str, str] = {}
+    if cr_needed:
+        with ThreadPoolExecutor(max_workers=min(6, len(cr_needed))) as pool:
+            futs = {
+                pool.submit(_fetch_crossref_doi, nd, timeout, None, contact_email): nd
+                for nd in cr_needed
+            }
+            for fut in as_completed(futs):
+                nd = futs[fut]
+                try:
+                    cr_map[nd.lower()] = fut.result()[0]
+                except Exception as exc:  # noqa: BLE001 - per-DOI isolation
+                    cr_errs[nd.lower()] = str(exc)
+
+    final: dict[str, dict[str, Any]] = {}
+    errs = {}
+    for nd in norm_dois:
+        low = nd.lower()
+        oa_rec = oa_map.get(low)
+        cr_rec = cr_map.get(low)
+        if oa_rec is not None:
+            if (
+                cr_rec is not None
+                and not _collapse(oa_rec.get("venue") or "")
+                and _collapse(cr_rec.get("venue") or "")
+                and _title_ratio(cr_rec.get("title") or "", oa_rec.get("title") or "") >= _CROSSREF_VENUE_TITLE_THRESHOLD
+            ):
+                oa_rec["venue"] = cr_rec["venue"]
+                if cr_rec.get("entry_type") in ("inproceedings", "article"):
+                    oa_rec["entry_type"] = cr_rec["entry_type"]
+            final[low] = oa_rec
+        elif cr_rec is not None:
+            final[low] = cr_rec
+        else:
+            cr_e = cr_errs.get(low, "not found")
+            errs[low] = f"OpenAlex: {batch_err}; CrossRef: {cr_e}" if batch_err else f"CrossRef: {cr_e}"
+    return final, errs, batch_err
+
+
+def _verify_records_dois(records: list[dict[str, Any]], key: str | None, timeout: int,
+                         fixture: dict[str, Any] | None, catalog: list[dict[str, Any]],
+                         contact_email: str | None = None) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    need_http: list[tuple[dict[str, Any], str]] = []
+    for rec in records:
+        doi = _normalize_doi(rec.get("doi") or "") if rec.get("doi") else ""
+        if not doi:
+            results.append({"local_id": rec.get("local_id"), "status": "no_doi"})
+            continue
+        if rec.get("doi_verified") == "verified":
+            results.append({"local_id": rec.get("local_id"), "doi": doi, "status": "already_verified"})
+            continue
+        sources = set(rec.get("sources") or ([rec["source"]] if rec.get("source") else []))
+        if _is_self_arxiv_doi(rec, doi) and bool({"arxiv", "openalex"} & sources):
+            rec["doi_verified"] = "verified"
+            results.append({"local_id": rec.get("local_id"), "doi": doi, "status": "verified",
+                            "similarity": 1.0, "source": "arxiv_self_doi"})
+            continue
+        need_http.append((rec, doi))
+
+    if not need_http:
+        return results
+    if fixture is not None or len(need_http) == 1:
+        for rec, _ in need_http:
+            results.append(_verify_record_doi(rec, key, timeout, fixture, catalog, contact_email=contact_email))
+        return results
+
+    resolved_map, errs, batch_err = _resolve_dois_batch(
+        [d for _, d in need_http], key, timeout, None, contact_email=contact_email,
+    )
+    fallback_checks: list[tuple[dict[str, Any], str]] = []
+    for rec, doi in need_http:
+        low = doi.lower()
+        remote = resolved_map.get(low)
+        if remote is not None:
+            results.append(_apply_doi_check(rec, doi, remote, catalog, "resolved_via_crossref" if remote.get("source") == "crossref" else None))
+        elif batch_err:
+            fallback_checks.append((rec, doi))
+        else:
+            err_msg = errs.get(low, f"DOI not found: {doi}")
+            msg = f"doi_check_failed ({doi}): {err_msg}"
+            if msg not in rec["warnings"]:
+                rec["warnings"].append(msg)
+            results.append({"local_id": rec.get("local_id"), "doi": doi, "status": "error", "error": err_msg})
+
+    for rec, _ in fallback_checks:
+        results.append(_verify_record_doi(rec, key, timeout, None, catalog, contact_email=contact_email))
+    return results
+
+
+def _enrich_records(records: list[dict[str, Any]], key: str | None, timeout: int,
+                    fixture: dict[str, Any] | None, catalog: list[dict[str, Any]],
+                    contact_email: str | None = None) -> tuple[list[str], dict[str, str]]:
+    """Cross-enrich arXiv-only records from OpenAlex (citations/DOIs) and OpenAlex-only records from arXiv (comments/dates)."""
+    need_oa = [r for r in records if r.get("eprint") and "openalex" not in (r.get("sources") or [])]
+    need_arx = [r for r in records if r.get("eprint") and "arxiv" not in (r.get("sources") or [])]
+    oa_dois = [f"{_ARXIV_SELF_DOI_PREFIX}{_normalize_arxiv_id(r['eprint'])}" for r in need_oa]
+    arx_ids = [_normalize_arxiv_id(r["eprint"]) for r in need_arx]
+    errors: dict[str, str] = {}
+    oa_hits: dict[str, dict[str, Any]] = {}
+    arx_hits: dict[str, dict[str, Any]] = {}
+
+    def _run_oa() -> tuple[dict[str, dict[str, Any]], str | None]:
+        return _batch_fetch_openalex_by_dois(oa_dois, key, timeout, fixture, contact_email=contact_email)
+
+    def _run_arx() -> tuple[dict[str, dict[str, Any]], str | None]:
+        if not arx_ids:
+            return {}, None
+        try:
+            items = _fetch_arxiv_ids(arx_ids, timeout, fixture)
+            return {_normalize_arxiv_id(it.get("eprint") or ""): it for it in items if it.get("eprint")}, None
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            return {}, str(exc)
+
+    if fixture is None and need_oa and need_arx:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            foa = pool.submit(_run_oa)
+            farx = pool.submit(_run_arx)
+            oa_hits, oa_err = foa.result()
+            arx_hits, arx_err = farx.result()
+    else:
+        oa_hits, oa_err = _run_oa()
+        arx_hits, arx_err = _run_arx()
+    if oa_err:
+        errors["enrich_openalex"] = oa_err
+    if arx_err:
+        errors["enrich_arxiv"] = arx_err
+
+    enriched_ids: list[str] = []
+    seen: set[str] = set()
+    for rec in need_oa:
+        ep = _normalize_arxiv_id(rec["eprint"])
+        inc = oa_hits.get(f"{_ARXIV_SELF_DOI_PREFIX}{ep}".lower())
+        if inc and _title_ratio(inc.get("title") or "", rec.get("title") or "") >= _TITLE_MERGE_THRESHOLD:
+            if _merge_two(rec, inc):
+                _classify_venue(rec, catalog)
+                if rec.get("local_id") and rec["local_id"] not in seen:
+                    enriched_ids.append(rec["local_id"])
+                    seen.add(rec["local_id"])
+    for rec in need_arx:
+        ep = _normalize_arxiv_id(rec["eprint"])
+        inc = arx_hits.get(ep)
+        if inc and _title_ratio(inc.get("title") or "", rec.get("title") or "") >= _TITLE_MERGE_THRESHOLD:
+            if _merge_two(rec, inc):
+                _classify_venue(rec, catalog)
+                if rec.get("local_id") and rec["local_id"] not in seen:
+                    enriched_ids.append(rec["local_id"])
+                    seen.add(rec["local_id"])
+    return enriched_ids, errors
 
 
 # ---------------------------------------------------------------- scoring, views & sessions
 
 def _score_record(rec: dict[str, Any], facets: dict[str, list[str]]) -> float:
+    tier, status = rec.get("venue_tier") or "preprint", rec.get("venue_status") or "preprint"
+    if status == "artifact":
+        rec["score"] = -1.0
+        return -1.0
     title_low = (rec.get("title") or "").lower()
     abs_low = (rec.get("summary") or "").lower()
     score = 0.0
@@ -267,7 +507,6 @@ def _score_record(rec: dict[str, Any], facets: dict[str, list[str]]) -> float:
             score += 2.0
         elif any(t.lower() in abs_low for t in terms if t.strip()):
             score += 1.0
-    tier, status = rec.get("venue_tier") or "preprint", rec.get("venue_status") or "preprint"
     score += _TIER_SCORE.get((tier, status), 2.0 if status in ("accepted_workshop", "accepted_other_track") else 0.5)
     cites = rec.get("cited_by_count")
     if isinstance(cites, int) and cites > 0:
@@ -286,9 +525,75 @@ def _assign_local_ids(records: list[dict[str, Any]], start_idx: int = 1) -> None
 
 
 def _compact_row(rec: dict[str, Any]) -> dict[str, Any]:
-    return {k: rec.get(k) for k in ("local_id", "year", "published", "canonical_venue", "venue_tier",
+    return {k: rec.get(k) for k in ("local_id", "year", "published", "venue_year", "canonical_venue", "venue_tier",
                                     "venue_status", "cited_by_count", "score", "eprint", "doi", "sources",
                                     "title", "warnings")}
+
+
+def _tsv_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        value = "; ".join(str(x) for x in value)
+    return re.sub(r"[\t\r\n]+", " ", str(value)).strip()
+
+
+def _format_compact_tsv(rows: list[dict[str, Any]], header_lines: list[str] | None = None) -> str:
+    cols = ("local_id", "published", "venue_year", "venue_tier", "venue_status", "canonical_venue",
+            "cited_by_count", "score", "eprint", "doi", "title", "warnings")
+    out = list(header_lines or [])
+    out.append("id\tpublished\tv_year\ttier\tstatus\tvenue\tcites\tscore\teprint\tdoi\ttitle\twarnings")
+    for row in rows:
+        out.append("\t".join(_tsv_cell(row.get(c)) for c in cols))
+    return "\n".join(out)
+
+
+def _filter_records(records: list[dict[str, Any]], tier: str | None = None, status: str | None = None,
+                    min_score: float | None = None, year_from: int | None = None, year_to: int | None = None,
+                    venue_year_from: int | None = None, venue_year_to: int | None = None,
+                    keyword: str | None = None, exclude_artifacts: bool = True,
+                    sort_by: str = "score") -> list[dict[str, Any]]:
+    tiers = {t.strip().lower() for t in _split_csv(tier)}
+    statuses = {s.strip().lower() for s in _split_csv(status)}
+    kw = (keyword or "").strip().lower()
+    out: list[dict[str, Any]] = []
+    for rec in records:
+        r_tier = str(rec.get("venue_tier") or "preprint").lower()
+        r_status = str(rec.get("venue_status") or "preprint").lower()
+        if exclude_artifacts and r_status == "artifact":
+            continue
+        if tiers and r_tier not in tiers:
+            continue
+        if statuses and r_status not in statuses:
+            continue
+        if min_score is not None and float(rec.get("score") or 0.0) < min_score:
+            continue
+        if year_from is not None or year_to is not None:
+            try:
+                yr = int(str(rec.get("year") or "")[:4])
+            except ValueError:
+                continue
+            if (year_from is not None and yr < year_from) or (year_to is not None and yr > year_to):
+                continue
+        if venue_year_from is not None or venue_year_to is not None:
+            try:
+                vyr = int(str(rec.get("venue_year") or "")[:4])
+            except ValueError:
+                continue
+            if (venue_year_from is not None and vyr < venue_year_from) or (venue_year_to is not None and vyr > venue_year_to):
+                continue
+        if kw:
+            hay = " ".join((str(rec.get("title") or ""), str(rec.get("summary") or ""), str(rec.get("comment") or ""), str(rec.get("canonical_venue") or ""))).lower()
+            if kw not in hay:
+                continue
+        out.append(rec)
+    if sort_by == "date":
+        out.sort(key=lambda r: (r.get("published") or "", r.get("score") or 0.0), reverse=True)
+    elif sort_by == "citations":
+        out.sort(key=lambda r: (r.get("cited_by_count") or -1, r.get("score") or 0.0), reverse=True)
+    else:
+        out.sort(key=lambda r: (r.get("score") or 0.0, r.get("published") or "", r.get("cited_by_count") or 0), reverse=True)
+    return out
 
 
 def _select_records(records: list[dict[str, Any]], ids_csv: str | None, top_n: int | None) -> tuple[list[dict[str, Any]], list[str]]:
@@ -300,7 +605,16 @@ def _select_records(records: list[dict[str, Any]], ids_csv: str | None, top_n: i
     return ordered[:max(1, top_n or 10)], []
 
 
-def _format_inspect_markdown(items: list[dict[str, Any]]) -> str:
+def _truncate_text(text: str, max_chars: int) -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    cut = text[:max_chars].rstrip()
+    if " " in cut and len(cut) > max_chars // 2:
+        cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:")
+    return f"{cut}..."
+
+
+def _format_inspect_markdown(items: list[dict[str, Any]], max_abstract_chars: int = 0) -> str:
     blocks = []
     for it in items:
         lines = [
@@ -321,7 +635,7 @@ def _format_inspect_markdown(items: list[dict[str, Any]]) -> str:
         if it.get("warnings"):
             lines.append(f"- **Warnings**: {'; '.join(it['warnings'])}")
         if it.get("summary"):
-            lines.append(f"- **Abstract**: {it['summary']}")
+            lines.append(f"- **Abstract**: {_truncate_text(it['summary'], max_abstract_chars)}")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
@@ -379,7 +693,12 @@ def _compile_plan_queries(plan: dict[str, Any]) -> dict[str, list[dict[str, Any]
     if any(t in ("ccf_a", "top_ai") for t in tiers) and facet_lists:
         target = "(" + " OR ".join(f"all:{_quote_phrase(t)}" for t in facet_lists[0][:5]) + ")"
         co = "(" + " OR ".join(f"co:{v}" for v in _DEFAULT_COMMENT_VENUES) + ")"
-        arxiv_specs.append({"query": f"{target} AND {co}", "field": "raw", "sort_by": "date", "tag": "venue_comment"})
+        if len(facet_lists) >= 2 and not plan.get("broad_venue_sweep"):
+            actions = "(" + " OR ".join(f"all:{_quote_phrase(t)}" for t in facet_lists[1][:6]) + ")"
+            venue_q = f"{target} AND {actions} AND {co}"
+        else:
+            venue_q = f"{target} AND {co}"
+        arxiv_specs.append({"query": venue_q, "field": "raw", "sort_by": "date", "tag": "venue_comment"})
     arxiv_specs += [{"query": eq, "field": "all", "sort_by": "relevance", "tag": "extra"} for eq in tail]
 
     oa_specs: list[dict[str, Any]] = []

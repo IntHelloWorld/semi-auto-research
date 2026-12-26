@@ -14,12 +14,13 @@ software engineering. The skill lives in [`skills/semi-auto-research/`](skills/s
 - **A tidy research repository**: six top-level directories. Heavy data and per-run outputs live in git-ignored
   `artifacts/`. Hygiene audits are `.gitignore`-aware.
 - **Traceable papers**: citations come from a script-first `lit_search.py` subcommand pipeline (`check`, `setup`,
-  `harvest`, `resolve`, `inspect`, `export-bib`) across arXiv + OpenAlex, CrossRef Polite Pool DOI fallback, and
-  bounded harness web search—gated by mandatory local setup of both a free OpenAlex API key (`OPENALEX_API_KEY`)
-  and a real contact email (`SEMI_AUTO_RESEARCH_CONTACT_EMAIL`) via `lit_search.py setup`, with built-in
-  CCF-A/top-AI venue tagging (`assets/venues.json`), temp-directory sessions, and DOI-title mismatch detection. All
-  citations need provenance and a locator (re-verified online via OpenAlex/CrossRef/arXiv), and paper numbers come
-  from registered runs through generated LaTeX macros.
+  `harvest`, `list`, `resolve`, `inspect`, `export-bib`) across parallel arXiv + OpenAlex, batch DOI lookup with
+  CrossRef Polite Pool fallback/enrichment, and bounded harness web search—gated by mandatory local setup of both a
+  free OpenAlex API key (`OPENALEX_API_KEY`) and a real contact email (`SEMI_AUTO_RESEARCH_CONTACT_EMAIL`) via
+  `lit_search.py setup --check`, with built-in CCF-A/top-AI venue tagging (`assets/venues.json` + DOI inference),
+  repository/artifact filtering, compact TSV views, temp-directory sessions, and DOI-title mismatch detection. All
+  citations need provenance and a locator (re-verified online concurrently via OpenAlex/CrossRef/arXiv), and paper
+  numbers come from registered runs through generated LaTeX macros.
 
 ```text
 <repo>/  research_state.json  docs/{ideation,plans}/vN/  src/  third_party/

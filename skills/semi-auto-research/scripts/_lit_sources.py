@@ -24,6 +24,20 @@ _ARXIV_NS = "{http://arxiv.org/schemas/atom}"
 _ARXIV_ID_RE = re.compile(r"(\d{4}\.\d{4,5}|[a-z\-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?", re.IGNORECASE)
 _DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_ARXIV_TOKEN_RE = re.compile(r'"[^"]+"|\(|\)|[^\s()]+')
+_ARXIV_BOOL_OPS = frozenset({"AND", "OR", "ANDNOT"})
+_ANON_AUTHOR_RE = re.compile(
+    r"^(?:anonymous(?:\s+authors?)?(?:\s+anonymous(?:\s+authors?)?)*|unknown|et\s+al\.?)$",
+    re.IGNORECASE,
+)
+_ORG_AUTHOR_RE = re.compile(
+    r"\b(?:association\s+for|proceedings\s+of|conference\s+on|symposium\s+on|"
+    r"international\s+conference|workshop\s+on|transactions\s+on)\b",
+    re.IGNORECASE,
+)
+_OPENALEX_DOI_BATCH_SIZE = 40
+_ARXIV_ID_BATCH_SIZE = 40
+_CROSSREF_VENUE_TITLE_THRESHOLD = 0.85
 
 
 class _RateLimitError(ValueError):
@@ -85,16 +99,28 @@ def _load_json_arg(spec: str) -> Any:
     return load_json(Path(spec[1:] if spec.startswith("@") else spec).expanduser())
 
 
+def _clean_authors(authors: list[str]) -> list[str]:
+    out: list[str] = []
+    for raw in authors or []:
+        name = _collapse(raw)
+        if not name or _ANON_AUTHOR_RE.match(name) or _ORG_AUTHOR_RE.search(name):
+            continue
+        out.append(name)
+    return out
+
+
 def _rec(source: str, rid: Any, etype: str, title: Any, authors: list[str], year: Any, venue: Any,
          doi: Any = "", url: Any = "", eprint: str = "", published: str = "", summary: str = "",
-         comment: str = "", categories: list[str] | None = None, cited_by_count: int | None = None) -> dict[str, Any]:
+         comment: str = "", categories: list[str] | None = None, cited_by_count: int | None = None,
+         work_type: str = "", source_type: str = "") -> dict[str, Any]:
     return {
         "id": str(rid or ""), "source": source, "entry_type": etype, "title": _collapse(title),
-        "authors": [a.strip() for a in authors if a and a.strip()], "year": str(year or "").strip(),
+        "authors": _clean_authors(authors), "year": str(year or "").strip(),
         "published": published, "venue": _collapse(venue),
         "doi": _normalize_doi(str(doi or "")) if doi else "", "url": str(url or "").strip(),
         "eprint": _normalize_arxiv_id(eprint) if eprint else "", "summary": _collapse(summary),
         "comment": _collapse(comment), "categories": categories or [], "cited_by_count": cited_by_count,
+        "work_type": str(work_type or "").lower(), "source_type": str(source_type or "").lower(),
     }
 
 
@@ -144,8 +170,33 @@ def _build_arxiv_query(query: str, field: str, categories: list[str]) -> str:
         expr = query.strip()
     else:
         prefix = _ARXIV_FIELD_PREFIX[field]
-        tokens = re.findall(r'"[^"]+"|\S+', query.strip())
-        expr = " AND ".join(f"{prefix}:{tok}" for tok in tokens) if tokens else query.strip()
+        tokens = _ARXIV_TOKEN_RE.findall(query.strip())
+        has_bool = any(tok in _ARXIV_BOOL_OPS or tok in ("(", ")") for tok in tokens)
+        if not has_bool:
+            plain = re.findall(r'"[^"]+"|\S+', query.strip())
+            expr = " AND ".join(f"{prefix}:{tok}" for tok in plain) if plain else query.strip()
+        else:
+            parts: list[str] = []
+            prev_kind = "start"
+            for tok in tokens:
+                if tok in _ARXIV_BOOL_OPS:
+                    if prev_kind == "term":
+                        parts.append(tok)
+                        prev_kind = "op"
+                elif tok == "(":
+                    if prev_kind == "term":
+                        parts.append("AND")
+                    parts.append("(")
+                    prev_kind = "open"
+                elif tok == ")":
+                    parts.append(")")
+                    prev_kind = "term"
+                else:
+                    if prev_kind == "term":
+                        parts.append("AND")
+                    parts.append(f"{prefix}:{tok}")
+                    prev_kind = "term"
+            expr = " ".join(parts).replace("( ", "(").replace(" )", ")")
     return f"({expr}) AND ({' OR '.join(f'cat:{c}' for c in categories)})" if categories else expr
 
 
@@ -244,9 +295,13 @@ def _parse_arxiv(xml_text: str) -> list[dict[str, Any]]:
 
 
 def _parse_openalex_item(item: dict[str, Any]) -> dict[str, Any]:
-    etype = {"article": "article", "journal-article": "article", "proceedings-article": "inproceedings"}.get(
-        str(item.get("type") or "").lower(), "misc"
-    )
+    raw_type = str(item.get("type") or "").lower()
+    etype = {
+        "article": "article",
+        "journal-article": "article",
+        "proceedings-article": "inproceedings",
+        "conference-paper": "inproceedings",
+    }.get(raw_type, "misc")
     source = (item.get("primary_location") or {}).get("source") or {}
     authors = [(a.get("author") or {}).get("display_name", "") for a in item.get("authorships") or []]
     published = str(item.get("publication_date") or "")[:10]
@@ -259,6 +314,7 @@ def _parse_openalex_item(item: dict[str, Any]) -> dict[str, Any]:
         url=item.get("doi") or item.get("id") or "", eprint=_extract_arxiv_from_openalex(item),
         published=published, summary=_reconstruct_abstract(item.get("abstract_inverted_index")),
         cited_by_count=cited if isinstance(cited, int) else None,
+        work_type=raw_type, source_type=str(source.get("type") or "").lower(),
     )
 
 
@@ -291,11 +347,15 @@ def _parse_crossref_item(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 break
     ct = msg.get("container-title") or []
     venue = ct[0] if isinstance(ct, list) and ct else (ct if isinstance(ct, str) else "")
+    if not _collapse(venue):
+        event = msg.get("event")
+        venue = str(event.get("name") or "") if isinstance(event, dict) else ""
     etype = {"journal-article": "article", "proceedings-article": "inproceedings"}.get(str(msg.get("type") or "").lower(), "misc")
     doi = _normalize_doi(str(msg.get("DOI") or msg.get("doi") or ""))
     url = str(msg.get("URL") or msg.get("url") or (f"https://doi.org/{doi}" if doi else "")).strip()
     return [_rec("crossref", doi, etype, title, authors, year, venue, doi=doi, url=url,
-                 published=published, summary=_strip_html(str(msg.get("abstract") or "")))]
+                 published=published, summary=_strip_html(str(msg.get("abstract") or "")),
+                 work_type=str(msg.get("type") or "").lower())]
 
 
 def _fetch_arxiv_ids(arxiv_ids: list[str], timeout: int, fixture: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -305,10 +365,21 @@ def _fetch_arxiv_ids(arxiv_ids: list[str], timeout: int, fixture: dict[str, Any]
             raise ValueError(str(sim_errors["arxiv_ids"]))
         raw_xml = fixture.get("arxiv_ids") or fixture.get("arxiv") or ""
         raw_xml = (raw_xml[0] if raw_xml else "") if isinstance(raw_xml, list) else raw_xml
-    else:
-        url = f"https://export.arxiv.org/api/query?id_list={urllib.parse.quote(','.join(arxiv_ids), safe=',')}&max_results={max(len(arxiv_ids), 1)}"
+        return _parse_arxiv(raw_xml) if raw_xml else []
+    out: list[dict[str, Any]] = []
+    unique_ids = list(dict.fromkeys(aid for aid in arxiv_ids if aid))
+    for i in range(0, len(unique_ids), _ARXIV_ID_BATCH_SIZE):
+        if i > 0:
+            time.sleep(_ARXIV_PAUSE_SECONDS)
+        chunk = unique_ids[i:i + _ARXIV_ID_BATCH_SIZE]
+        url = (
+            f"https://export.arxiv.org/api/query?id_list={urllib.parse.quote(','.join(chunk), safe=',')}"
+            f"&max_results={max(len(chunk), 1)}"
+        )
         raw_xml = http_get(url, timeout, "application/atom+xml")
-    return _parse_arxiv(raw_xml) if raw_xml else []
+        if raw_xml:
+            out.extend(_parse_arxiv(raw_xml))
+    return out
 
 
 def _fetch_arxiv_page(query: str, field: str, categories: list[str], sort_by: str, start: int, limit: int,
@@ -341,9 +412,88 @@ def _fetch_openalex_page(query: str, field: str, year_from: int | None, year_to:
     return _parse_openalex(payload) if payload else []
 
 
+def _fetch_crossref_doi(doi: str, timeout: int, fixture: dict[str, Any] | None,
+                        contact_email: str | None = None) -> list[dict[str, Any]]:
+    norm_doi = _normalize_doi(doi)
+    effective_email, _ = resolve_contact_email(contact_email)
+    req_headers = {"User-Agent": f"SemiAutoResearch/1.0 (mailto:{effective_email})"} if contact_email else None
+    if fixture is not None:
+        cr_map = fixture.get("crossref_dois")
+        payload = cr_map.get(norm_doi) if isinstance(cr_map, dict) else None
+        if not payload:
+            raise ValueError(f"DOI not found in CrossRef fixture: {norm_doi}")
+    else:
+        payload = _fetch_json_with_429(_build_crossref_doi_url(norm_doi, effective_email), timeout,
+                                       source_name="CrossRef", headers=req_headers)
+    parsed = _parse_crossref_item(payload)
+    if not parsed:
+        raise ValueError(f"CrossRef returned empty result: {norm_doi}")
+    return parsed
+
+
+def _enrich_openalex_with_crossref(oa_rec: dict[str, Any], norm_doi: str, timeout: int,
+                                   fixture: dict[str, Any] | None,
+                                   contact_email: str | None = None) -> dict[str, Any]:
+    if norm_doi.lower().startswith("10.48550/arxiv.") or _collapse(oa_rec.get("venue") or ""):
+        return oa_rec
+    if fixture is not None and norm_doi not in (fixture.get("crossref_dois") or {}):
+        return oa_rec
+    try:
+        cr_list = _fetch_crossref_doi(norm_doi, timeout, fixture, contact_email=contact_email)
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError):
+        return oa_rec
+    cr_rec = cr_list[0]
+    if _collapse(cr_rec.get("venue") or "") and _title_ratio(cr_rec.get("title") or "", oa_rec.get("title") or "") >= _CROSSREF_VENUE_TITLE_THRESHOLD:
+        oa_rec["venue"] = cr_rec["venue"]
+        if cr_rec.get("entry_type") in ("inproceedings", "article"):
+            oa_rec["entry_type"] = cr_rec["entry_type"]
+    return oa_rec
+
+
+def _batch_fetch_openalex_by_dois(dois: list[str], key: str | None, timeout: int,
+                                  fixture: dict[str, Any] | None,
+                                  contact_email: str | None = None) -> tuple[dict[str, dict[str, Any]], str | None]:
+    norm_dois = list(dict.fromkeys(_normalize_doi(d) for d in dois if _normalize_doi(d)))
+    if not norm_dois:
+        return {}, None
+    found: dict[str, dict[str, Any]] = {}
+    if fixture is not None:
+        if (fixture.get("errors") or {}).get("openalex_429"):
+            return {}, "Simulated HTTP 429 from OpenAlex"
+        doi_map = fixture.get("dois")
+        for nd in norm_dois:
+            payload = (doi_map.get(nd) if isinstance(doi_map, dict) else
+                       next((w for w in (doi_map or []) if isinstance(w, dict) and _normalize_doi(str(w.get("doi") or "")).lower() == nd.lower()), None))
+            if payload:
+                parsed = _parse_openalex(payload)
+                if parsed:
+                    found[nd.lower()] = parsed[0]
+        return found, None
+
+    effective_email, _ = resolve_contact_email(contact_email)
+    req_headers = {"User-Agent": f"SemiAutoResearch/1.0 (mailto:{effective_email})"} if contact_email else None
+    last_err: str | None = None
+    for i in range(0, len(norm_dois), _OPENALEX_DOI_BATCH_SIZE):
+        chunk = norm_dois[i:i + _OPENALEX_DOI_BATCH_SIZE]
+        flt = "|".join(f"https://doi.org/{d}" for d in chunk)
+        params: dict[str, Any] = {"filter": f"doi:{flt}", "per-page": 50}
+        if key:
+            params["api_key"] = key
+        url = f"https://api.openalex.org/works?{urllib.parse.urlencode(params, safe=':,><|/')}"
+        try:
+            payload = _fetch_json_with_429(url, timeout, source_name="OpenAlex", headers=req_headers)
+            for rec in _parse_openalex(payload):
+                rd = _normalize_doi(rec.get("doi") or "").lower()
+                if rd:
+                    found[rd] = rec
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
+            last_err = str(exc)
+    return found, last_err
+
+
 def _resolve_single_doi(doi: str, key: str | None, timeout: int, fixture: dict[str, Any] | None,
                         contact_email: str | None = None) -> tuple[list[dict[str, Any]], str | None]:
-    """Lookup one DOI via OpenAlex (0-credit single entity), falling back to CrossRef Polite Pool."""
+    """Lookup one DOI via OpenAlex (0-credit single entity), enriching empty venues or falling back via CrossRef."""
     norm_doi = _normalize_doi(doi)
     effective_email, _ = resolve_contact_email(contact_email)
     req_headers = {"User-Agent": f"SemiAutoResearch/1.0 (mailto:{effective_email})"} if contact_email else None
@@ -364,20 +514,13 @@ def _resolve_single_doi(doi: str, key: str | None, timeout: int, fixture: dict[s
             payload = _fetch_json_with_429(url, timeout, source_name="OpenAlex", headers=req_headers)
         parsed = _parse_openalex(payload)
         if parsed:
+            _enrich_openalex_with_crossref(parsed[0], norm_doi, timeout, fixture, contact_email=contact_email)
             return parsed, None
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
         oa_error = str(exc)
 
     try:
-        if fixture is not None:
-            cr_map = fixture.get("crossref_dois")
-            payload = cr_map.get(norm_doi) if isinstance(cr_map, dict) else None
-            if not payload:
-                raise ValueError(f"DOI not found in CrossRef fixture: {norm_doi}")
-        else:
-            payload = _fetch_json_with_429(_build_crossref_doi_url(norm_doi, effective_email), timeout,
-                                           source_name="CrossRef", headers=req_headers)
-        parsed = _parse_crossref_item(payload)
+        parsed = _fetch_crossref_doi(norm_doi, timeout, fixture, contact_email=contact_email)
         if parsed:
             return parsed, oa_error
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as cr_exc:

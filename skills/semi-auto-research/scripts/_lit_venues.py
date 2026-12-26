@@ -9,8 +9,33 @@ from _common import load_json, skill_root
 from _lit_sources import _collapse
 
 _PREPRINT_VENUES = frozenset({
-    "", "arxiv", "arxiv preprint", "corr", "biorxiv", "medrxiv", "ssrn", "research square", "zenodo",
+    "", "arxiv", "arxiv preprint", "corr", "biorxiv", "medrxiv", "chemrxiv", "techrxiv",
+    "engrxiv", "psyarxiv", "socarxiv", "ssrn", "research square", "zenodo", "figshare",
+    "preprints.org", "osf preprints", "authorea",
 })
+_PREPRINT_VENUE_RE = re.compile(
+    r"\b(?:arxiv|corr|biorxiv|medrxiv|chemrxiv|techrxiv|engrxiv|psyarxiv|socarxiv|"
+    r"ssrn(?:\s+electronic\s+journal)?|research\s+square|zenodo|figshare|preprints\.org|"
+    r"osf\s+preprints|authorea|hal\s+open\s+science|open\s+science\s+framework)\b",
+    re.IGNORECASE,
+)
+_ARTIFACT_WORK_TYPES = frozenset({
+    "dataset", "software", "paratext", "erratum", "editorial", "letter", "libguides",
+})
+_ARTIFACT_REPO_DOI_PREFIXES = ("10.5281/zenodo.", "10.6084/m9.figshare.")
+_ARTIFACT_REPO_VENUE_RE = re.compile(r"\b(?:zenodo|figshare)\b", re.IGNORECASE)
+_ARTIFACT_TITLE_RE = re.compile(
+    r"^(?:replication\s+(?:package|materials?|data|artifacts?)|artifacts?\s+(?:for|of)|"
+    r"supplementary\s+(?:material|data)|dataset\s+(?:for|of))|"
+    r"\b(?:replication\s+package|reproducibility\s+artifacts?|mining,\s*audit,\s*and\s*analysis\s+code)\b",
+    re.IGNORECASE,
+)
+_ACL_DOI_RE = re.compile(
+    r"^10\.18653/(?:v1/)?(20[2-3]\d)\.(acl|emnlp|naacl|eacl|findings-acl|findings-emnlp|findings-naacl|findings-eacl)-([a-z0-9_-]+)\.",
+    re.IGNORECASE,
+)
+_ACL_MAIN_TRACKS = frozenset({"main", "long"})
+_ACL_OTHER_TRACKS = frozenset({"short", "demo", "demos", "industry", "srw", "findings", "tutorial"})
 _ACCEPT_CUE_RE = re.compile(
     r"\b(?:accepted|published|to appear|appears in|camera[- ]ready|proceedings of|proc\.\s*of|"
     r"oral|spotlight|presented at)\b",
@@ -18,9 +43,11 @@ _ACCEPT_CUE_RE = re.compile(
 )
 _UNDER_REVIEW_CUE_RE = re.compile(r"\b(?:under review|submitted to|in submission)\b", re.IGNORECASE)
 _REVIEW_CUE_RE = re.compile(r"\b(?:under review|submitted to|in submission|preprint)\b", re.IGNORECASE)
-_WORKSHOP_CUE_RE = re.compile(r"\bworkshop\b", re.IGNORECASE)
+_WORKSHOP_CUE_RE = re.compile(r"\bworkshops?\b", re.IGNORECASE)
 _OTHER_TRACK_CUE_RE = re.compile(
-    r"\b(?:findings|nier|demo|demonstration|industry track|companion|vision paper|doctoral|short paper)\b",
+    r"\b(?:findings|nier|demos?|demonstrations?|industry\s+track|companion|vision\s+paper|doctoral|"
+    r"short\s+paper|seis|software\s+engineering\s+in\s+(?:society|practice)|seip|"
+    r"tool\s+(?:demo|track)|poster|extended\s+abstract|artifacts?\s+track)\b",
     re.IGNORECASE,
 )
 _YEAR_4_RE = re.compile(r"\b(20[2-3]\d)\b")
@@ -30,7 +57,48 @@ _CLAUSE_SPLIT_RE = re.compile(r"\.\s+|;\s+|\n+")
 _DEFAULT_COMMENT_VENUES = (
     "ICSE", "FSE", "ASE", "ISSTA", "OOPSLA", "PLDI", "POPL",
     "NeurIPS", "ICML", "ACL", "AAAI", "IJCAI", "CCS", "USENIX", "ICLR", "EMNLP",
+    "SIGIR", "KDD", "NDSS", "TOSEM", "TSE", "CHI", "SIGMOD", "VLDB", "COLM",
 )
+
+
+def _is_preprint_venue(raw_venue: str, source_type: str = "") -> bool:
+    clean = _collapse(raw_venue)
+    if not clean or clean.lower() in _PREPRINT_VENUES:
+        return True
+    if source_type.lower() == "repository":
+        return True
+    return bool(_PREPRINT_VENUE_RE.search(clean))
+
+
+def _is_artifact_record(rec: dict[str, Any]) -> bool:
+    if str(rec.get("work_type") or "").lower() in _ARTIFACT_WORK_TYPES:
+        return True
+    doi = str(rec.get("doi") or "").lower()
+    venue = _collapse(rec.get("venue") or "")
+    is_data_repo = doi.startswith(_ARTIFACT_REPO_DOI_PREFIXES) or bool(_ARTIFACT_REPO_VENUE_RE.search(venue))
+    if not is_data_repo:
+        return False
+    title = _collapse(rec.get("title") or "")
+    return bool(_ARTIFACT_TITLE_RE.search(title)) or not rec.get("authors")
+
+
+def _infer_venue_from_doi(doi: str, catalog: list[dict[str, Any]]) -> tuple[dict[str, Any], str, str] | None:
+    m = _ACL_DOI_RE.match((doi or "").strip())
+    if not m:
+        return None
+    year, raw_venue, raw_track = m.group(1), m.group(2).lower(), m.group(3).lower()
+    is_findings = raw_venue.startswith("findings-")
+    base_name = (raw_venue.removeprefix("findings-") if is_findings else raw_venue).upper()
+    entry = _match_venue_in_text(base_name, catalog)
+    if entry is None:
+        return None
+    if is_findings or raw_track in _ACL_OTHER_TRACKS or any(raw_track.startswith(f"{t}") for t in ("demo", "short", "industry", "srw", "findings", "tutorial")):
+        status = "accepted_other_track"
+    elif raw_track in _ACL_MAIN_TRACKS:
+        status = "accepted_main"
+    else:
+        status = "accepted_other_track"
+    return entry, year, status
 
 
 def _compile_venue_entry(raw: dict[str, Any]) -> dict[str, Any]:
@@ -97,20 +165,45 @@ def _classify_track(text: str, is_comment: bool = False) -> str:
 
 def _classify_venue(rec: dict[str, Any], catalog: list[dict[str, Any]]) -> dict[str, Any]:
     raw_venue = _collapse(rec.get("venue") or "")
-    if raw_venue and raw_venue.lower() not in _PREPRINT_VENUES:
+    source_type = str(rec.get("source_type") or "")
+    doi_usable = (
+        bool(rec.get("doi"))
+        and rec.get("doi_verified") != "mismatch"
+        and rec.get("doi") != rec.get("rejected_doi")
+    )
+    doi_match = _infer_venue_from_doi(str(rec.get("doi") or ""), catalog) if doi_usable else None
+
+    if not _is_preprint_venue(raw_venue, source_type):
         matched = _match_venue_in_text(raw_venue, catalog)
         evidence = next((s for s in ("openalex", "crossref") if s in (rec.get("sources") or [rec.get("source")])),
                         rec.get("source") or "none")
         year = _extract_clause_year(raw_venue, str(rec.get("year") or ""))
+        status = _classify_track(raw_venue, is_comment=False)
+        if matched is None and doi_match is not None:
+            matched, year, status = doi_match
+            evidence = "doi"
+        elif matched is not None and doi_match is not None and doi_match[0]["canonical"] == matched["canonical"]:
+            year = doi_match[1] or year
+            if doi_match[2] == "accepted_other_track":
+                status = "accepted_other_track"
         rec["canonical_venue"] = f"{matched['canonical']} {year}".strip() if matched else raw_venue
         rec["venue_tier"] = matched["tier"] if matched else "other_peer_reviewed"
-        rec["venue_status"] = _classify_track(raw_venue, is_comment=False)
+        rec["venue_status"] = status
         rec["venue_evidence"] = evidence
+        rec["venue_year"] = year
+        return rec
+
+    if _is_artifact_record(rec):
+        rec["canonical_venue"] = raw_venue or "repository artifact"
+        rec["venue_tier"] = "preprint"
+        rec["venue_status"] = "artifact"
+        rec["venue_evidence"] = rec.get("source") or "none"
+        rec["venue_year"] = ""
         return rec
 
     comment = _collapse(rec.get("comment") or "")
+    saw_review = False
     if comment:
-        saw_review = False
         for clause in _split_comment_clauses(comment):
             has_review = bool(_REVIEW_CUE_RE.search(clause))
             has_accept = bool(_ACCEPT_CUE_RE.search(clause))
@@ -124,22 +217,36 @@ def _classify_venue(rec: dict[str, Any], catalog: list[dict[str, Any]]) -> dict[
                     rec["canonical_venue"] = f"{matched['canonical']} {year_out}".strip()
                     rec["venue_tier"] = matched["tier"]
                 elif has_accept:
+                    year_out = year or str(rec.get("year") or "")[:4]
                     rec["canonical_venue"] = clause[:80]
                     rec["venue_tier"] = "other_peer_reviewed"
                 else:
                     continue
                 rec["venue_status"] = _classify_track(clause, is_comment=True)
                 rec["venue_evidence"] = "arxiv_comment"
+                rec["venue_year"] = year_out
                 return rec
-        if saw_review:
-            rec["canonical_venue"] = "arXiv preprint"
-            rec["venue_tier"] = "preprint"
-            rec["venue_status"] = "under_review"
-            rec["venue_evidence"] = "arxiv_comment"
-            return rec
+
+    if doi_match is not None:
+        matched, year, status = doi_match
+        rec["canonical_venue"] = f"{matched['canonical']} {year}".strip()
+        rec["venue_tier"] = matched["tier"]
+        rec["venue_status"] = status
+        rec["venue_evidence"] = "doi"
+        rec["venue_year"] = year
+        return rec
+
+    if saw_review:
+        rec["canonical_venue"] = "arXiv preprint"
+        rec["venue_tier"] = "preprint"
+        rec["venue_status"] = "under_review"
+        rec["venue_evidence"] = "arxiv_comment"
+        rec["venue_year"] = ""
+        return rec
 
     rec["canonical_venue"] = "arXiv preprint" if rec.get("eprint") else (raw_venue or "unknown")
     rec["venue_tier"] = "preprint"
     rec["venue_status"] = "preprint"
     rec["venue_evidence"] = "none"
+    rec["venue_year"] = ""
     return rec

@@ -63,7 +63,7 @@ description: >-
 | `status.py` | Dashboard and recommended next action. |
 | `init_repo.py` | Scaffold a repository (never overwrites existing files). |
 | `new_version.py` | Pass a gate (`--approve-current`) or create the next version (`--reason` when superseding). |
-| `lit_search.py` | Script-first literature pipeline (`check`, `setup`, `harvest`, `resolve`, `inspect`, `export-bib`) across arXiv + OpenAlex (with CrossRef Polite Pool DOI fallback), CCF-A/top-AI tagging, DOI mismatch checks, temp sessions, and an unbypassable OpenAlex + contact-email setup gate (legacy flags preserved). |
+| `lit_search.py` | Script-first literature pipeline (`check`, `setup [--check]`, `harvest [--format tsv]`, `list`, `resolve [--enrich --verify-dois]`, `inspect [--max-abstract-chars]`, `export-bib`) across parallel arXiv + OpenAlex (with batch DOI lookup, CrossRef Polite Pool fallback/enrichment, repository/artifact filtering, CCF-A/top-AI tagging, DOI mismatch checks, temp sessions, and an unbypassable OpenAlex + contact-email setup gate; legacy flags preserved). |
 | `verify_bib.py` | BibTeX syntax, duplicates, provenance, locators; `--online` re-checks titles via DOI/arXiv. |
 | `register_run.py` | Record a run, auto-evaluate circuit breakers, hash artifacts, enforce retry/dirty/freeze rules. |
 | `validate_contract.py` | Stage contracts, approval locks, citations, traceability, macro freshness. |

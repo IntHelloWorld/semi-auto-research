@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import argparse
 import json
 import sys
+import time
 import urllib.error
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -19,17 +21,21 @@ from _lit_corpus import (  # noqa: E402
     _compact_row,
     _compile_plan_queries,
     _default_session_path,
+    _enrich_records,
+    _filter_records,
+    _format_compact_tsv,
     _format_inspect_markdown,
     _load_existing_bib,
     _load_or_init_session,
     _make_key,  # noqa: F401 - re-exported for tests
     _merge_into_records,
     _parse_web_records,
+    _resolve_dois_batch,
     _save_session,
     _score_record,
     _select_provenance,
     _select_records,
-    _verify_record_doi,
+    _verify_records_dois,
     _write_bib_blocks,
 )
 from _lit_legacy import _run_legacy, search  # noqa: E402,F401 - re-exported for legacy API
@@ -48,14 +54,13 @@ from _lit_sources import (  # noqa: E402
     _normalize_arxiv_id,
     _normalize_doi,
     _rec,  # noqa: F401 - re-exported for tests
-    _resolve_single_doi,
     _split_csv,
 )
 from _lit_venues import _classify_venue, _load_venue_catalog  # noqa: E402,F401 - re-exported for tests
 
-_SUBCOMMANDS = frozenset({"check", "setup", "harvest", "resolve", "inspect", "export-bib"})
+_SUBCOMMANDS = frozenset({"check", "setup", "harvest", "list", "resolve", "inspect", "export-bib"})
 _INSPECT_FIELDS = (
-    "local_id", "title", "authors", "year", "published", "canonical_venue", "venue",
+    "local_id", "title", "authors", "year", "published", "venue_year", "canonical_venue", "venue",
     "venue_tier", "venue_status", "venue_evidence", "cited_by_count", "score",
     "eprint", "doi", "doi_verified", "rejected_doi", "url", "sources", "comment",
     "categories", "warnings", "summary",
@@ -64,6 +69,56 @@ _INSPECT_FIELDS = (
 
 def _load_fixture(path_arg: str | None) -> dict[str, Any] | None:
     return json.loads(Path(path_arg).read_text(encoding="utf-8")) if path_arg else None
+
+
+def _run_arxiv_harvest(specs: list[dict[str, Any]], categories: list[str], limit: int, timeout: int,
+                       fixture: dict[str, Any] | None) -> tuple[dict[int, list[dict[str, Any]]], dict[str, str], float]:
+    t0 = time.monotonic()
+    batches: dict[int, list[dict[str, Any]]] = {}
+    errors: dict[str, str] = {}
+    pause_needed = False
+    for idx, spec in enumerate(specs):
+        try:
+            batch, did_http = _fetch_arxiv_page(spec["query"], spec["field"], categories, spec["sort_by"],
+                                                0, limit, timeout, fixture, idx=idx, pause_needed=pause_needed)
+            pause_needed = pause_needed or did_http
+            batches[idx] = batch
+        except (urllib.error.URLError, TimeoutError, ET.ParseError, OSError, ValueError) as exc:
+            errors[f"arxiv:{spec['tag']}"] = str(exc)
+    return batches, errors, round(time.monotonic() - t0, 2)
+
+
+def _run_openalex_harvest(specs: list[dict[str, Any]], year_from: int | None, year_to: int | None,
+                          limit: int, key: str | None, timeout: int,
+                          fixture: dict[str, Any] | None) -> tuple[dict[int, list[dict[str, Any]]], dict[str, str], float]:
+    t0 = time.monotonic()
+    batches: dict[int, list[dict[str, Any]]] = {}
+    errors: dict[str, str] = {}
+
+    def _one(idx: int, spec: dict[str, Any]) -> tuple[int, str, list[dict[str, Any]] | None, str | None]:
+        try:
+            return idx, spec["tag"], _fetch_openalex_page(
+                spec["query"], spec["field"], year_from, year_to, None,
+                spec["sort_by"], 1, limit, key, timeout, fixture, idx=idx,
+            ), None
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
+            return idx, spec["tag"], None, str(exc)
+
+    if fixture is not None or len(specs) <= 1:
+        for idx, spec in enumerate(specs):
+            i, tag, batch, err = _one(idx, spec)
+            if err is not None:
+                errors[f"openalex:{tag}"] = err
+            elif batch is not None:
+                batches[i] = batch
+    else:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for i, tag, batch, err in pool.map(lambda item: _one(item[0], item[1]), enumerate(specs)):
+                if err is not None:
+                    errors[f"openalex:{tag}"] = err
+                elif batch is not None:
+                    batches[i] = batch
+    return batches, errors, round(time.monotonic() - t0, 2)
 
 
 def _cmd_harvest(args: argparse.Namespace) -> dict[str, Any]:
@@ -78,6 +133,7 @@ def _cmd_harvest(args: argparse.Namespace) -> dict[str, Any]:
             "setup_hints": gate["hints"],
         }
 
+    t0 = time.monotonic()
     plan = _load_json_arg(args.plan)
     if not isinstance(plan, dict):
         raise ValueError("Search plan must be a JSON object")
@@ -91,6 +147,7 @@ def _cmd_harvest(args: argparse.Namespace) -> dict[str, Any]:
     if bad:
         raise ValueError(f"Unsupported source(s) in plan: {', '.join(bad)}")
     limit = max(1, int(plan.get("per_query_limit") or 25))
+    exclude_artifacts = bool(plan.get("exclude_artifacts", True))
     extra_venues = plan.get("extra_venues") if isinstance(plan.get("extra_venues"), list) else []
     catalog = _load_venue_catalog(extra_venues)
     raw_facets = plan.get("facets") if isinstance(plan.get("facets"), dict) else {}
@@ -100,33 +157,42 @@ def _cmd_harvest(args: argparse.Namespace) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
     errors: dict[str, str] = {}
     hits: dict[str, int] = {s: 0 for s in sources}
-    queries_run: dict[str, list[str]] = {s: [] for s in sources}
-    arxiv_pause = False
+    queries_run: dict[str, list[str]] = {
+        s: [f"[{sp['tag']}:{sp['sort_by']}] {sp['query']}" for sp in compiled[s]] for s in sources
+    }
+    timings: dict[str, float] = {}
+    arx_batches: dict[int, list[dict[str, Any]]] = {}
+    oa_batches: dict[int, list[dict[str, Any]]] = {}
 
-    if "arxiv" in sources:
-        for idx, spec in enumerate(compiled["arxiv"]):
-            queries_run["arxiv"].append(f"[{spec['tag']}:{spec['sort_by']}] {spec['query']}")
-            try:
-                batch, did_http = _fetch_arxiv_page(spec["query"], spec["field"], categories, spec["sort_by"],
-                                                    0, limit, args.timeout, fixture, idx=idx, pause_needed=arxiv_pause)
-                arxiv_pause = arxiv_pause or did_http
-                filtered = [r for r in batch if _in_year_range(r, year_from, year_to)]
-                hits["arxiv"] += len(filtered)
-                _merge_into_records(records, filtered, catalog)
-            except (urllib.error.URLError, TimeoutError, ET.ParseError, OSError, ValueError) as exc:
-                errors[f"arxiv:{spec['tag']}"] = str(exc)
+    if fixture is None and "arxiv" in sources and "openalex" in sources:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_arx = pool.submit(_run_arxiv_harvest, compiled["arxiv"], categories, limit, args.timeout, None)
+            f_oa = pool.submit(_run_openalex_harvest, compiled["openalex"], year_from, year_to, limit, gate["key"], args.timeout, None)
+            arx_batches, arx_err, timings["arxiv"] = f_arx.result()
+            oa_batches, oa_err, timings["openalex"] = f_oa.result()
+            errors.update(arx_err)
+            errors.update(oa_err)
+    else:
+        if "arxiv" in sources:
+            arx_batches, arx_err, timings["arxiv"] = _run_arxiv_harvest(compiled["arxiv"], categories, limit, args.timeout, fixture)
+            errors.update(arx_err)
+        if "openalex" in sources:
+            oa_batches, oa_err, timings["openalex"] = _run_openalex_harvest(compiled["openalex"], year_from, year_to, limit, gate["key"], args.timeout, fixture)
+            errors.update(oa_err)
 
-    if "openalex" in sources:
-        for idx, spec in enumerate(compiled["openalex"]):
-            queries_run["openalex"].append(f"[{spec['tag']}:{spec['sort_by']}] {spec['query']}")
-            try:
-                batch = _fetch_openalex_page(spec["query"], spec["field"], year_from, year_to, None,
-                                             spec["sort_by"], 1, limit, gate["key"], args.timeout, fixture, idx=idx)
-                filtered = [r for r in batch if _in_year_range(r, year_from, year_to)]
-                hits["openalex"] += len(filtered)
-                _merge_into_records(records, filtered, catalog)
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
-                errors[f"openalex:{spec['tag']}"] = str(exc)
+    for src, batches in (("arxiv", arx_batches), ("openalex", oa_batches)):
+        if src not in sources:
+            continue
+        for idx in sorted(batches):
+            filtered = [r for r in batches[idx] if _in_year_range(r, year_from, year_to)]
+            hits[src] += len(filtered)
+            _merge_into_records(records, filtered, catalog)
+
+    filtered_artifacts = 0
+    if exclude_artifacts:
+        kept = [r for r in records if r.get("venue_status") != "artifact"]
+        filtered_artifacts = len(records) - len(kept)
+        records = kept
 
     for rec in records:
         _score_record(rec, facets)
@@ -137,7 +203,9 @@ def _cmd_harvest(args: argparse.Namespace) -> dict[str, Any]:
     now = now_utc_iso()
     _save_session(session_path, {
         "schema_version": "1.0", "topic": topic, "created_at": now, "updated_at": now, "plan": plan,
-        "extra_venues": extra_venues, "stats": {"per_source_hits": hits, "queries_run": queries_run, "errors": errors},
+        "extra_venues": extra_venues,
+        "stats": {"per_source_hits": hits, "queries_run": queries_run, "filtered_artifacts": filtered_artifacts,
+                  "errors": errors},
         "records": records,
     })
 
@@ -146,19 +214,42 @@ def _cmd_harvest(args: argparse.Namespace) -> dict[str, Any]:
     for rec in records:
         tier_counts[rec.get("venue_tier", "preprint")] = tier_counts.get(rec.get("venue_tier", "preprint"), 0) + 1
         status_counts[rec.get("venue_status", "preprint")] = status_counts.get(rec.get("venue_status", "preprint"), 0) + 1
+    timings["total"] = round(time.monotonic() - t0, 2)
 
     top_n = max(1, int(args.top))
     return {
         "ok": bool(records) or len(errors) < max(sum(len(v) for v in queries_run.values()), 1),
         "session_path": session_path.as_posix(), "total_candidates": len(records),
         "returned_count": min(len(records), top_n),
+        "timing_seconds": timings,
         "stats": {"per_source_hits": hits, "queries_run": queries_run, "venue_tier_counts": tier_counts,
-                  "venue_status_counts": status_counts, "errors": errors},
+                  "venue_status_counts": status_counts, "filtered_artifacts": filtered_artifacts, "errors": errors},
         "candidates": [_compact_row(r) for r in records[:top_n]],
     }
 
 
+def _cmd_list(args: argparse.Namespace) -> dict[str, Any]:
+    session_path = Path(args.session).expanduser().resolve()
+    records = list(load_json(session_path).get("records") or [])
+    filtered = _filter_records(
+        records, tier=args.tier, status=args.status, min_score=args.min_score,
+        year_from=args.year_from, year_to=args.year_to,
+        venue_year_from=args.venue_year_from, venue_year_to=args.venue_year_to,
+        keyword=args.keyword, exclude_artifacts=not args.include_artifacts, sort_by=args.sort_by,
+    )
+    offset = max(0, int(args.offset))
+    limit = max(1, int(args.limit))
+    sliced = filtered[offset:offset + limit]
+    return {
+        "ok": True, "session_path": session_path.as_posix(),
+        "total_in_session": len(records), "matched_count": len(filtered),
+        "offset": offset, "returned_count": len(sliced),
+        "candidates": [_compact_row(r) for r in sliced],
+    }
+
+
 def _cmd_resolve(args: argparse.Namespace) -> dict[str, Any]:
+    t0 = time.monotonic()
     fixture = _load_fixture(args.offline_fixture)
     key, _ = resolve_openalex_api_key(args.openalex_api_key)
     session_path, session = _load_or_init_session(args.session)
@@ -176,12 +267,15 @@ def _cmd_resolve(args: argparse.Namespace) -> dict[str, Any]:
         except (urllib.error.URLError, TimeoutError, ET.ParseError, OSError, ValueError) as exc:
             errors["arxiv_ids"] = str(exc)
 
-    for doi in [_normalize_doi(x) for x in _split_csv(args.dois)]:
-        try:
-            resolved, _ = _resolve_single_doi(doi, key, args.timeout, fixture, contact_email=args.contact_email)
-            incoming.extend(resolved)
-        except ValueError as exc:
-            errors[f"doi:{doi}"] = str(exc)
+    dois = [_normalize_doi(x) for x in _split_csv(args.dois)]
+    if dois:
+        resolved_map, doi_errs, _ = _resolve_dois_batch(dois, key, args.timeout, fixture, contact_email=args.contact_email)
+        for nd in dois:
+            rec = resolved_map.get(nd.lower())
+            if rec is not None:
+                incoming.append(rec)
+            else:
+                errors[f"doi:{nd}"] = doi_errs.get(nd.lower(), "not found")
 
     if args.web_records:
         incoming.extend(_parse_web_records(args.web_records))
@@ -191,19 +285,33 @@ def _cmd_resolve(args: argparse.Namespace) -> dict[str, Any]:
     added_ids = [records[i]["local_id"] for i in added_idxs]
     updated_ids = [records[i]["local_id"] for i in updated_idxs]
 
+    enriched_ids: list[str] = []
+    if args.enrich:
+        enrich_targets = set(_split_csv(args.enrich_ids)) if args.enrich_ids else None
+        pool_recs = [r for r in records if enrich_targets is None or r.get("local_id") in enrich_targets]
+        enriched_ids, enrich_errs = _enrich_records(pool_recs, key, args.timeout, fixture, catalog,
+                                                    contact_email=args.contact_email)
+        errors.update(enrich_errs)
+
     doi_checks: list[dict[str, Any]] = []
     if args.verify_dois:
         targets = set(_split_csv(args.verify_ids)) if args.verify_ids else None
+        to_verify = []
         for rec in records:
+            if not rec.get("doi"):
+                continue
             lid = rec.get("local_id")
-            should = (bool(rec.get("doi")) and lid in targets) if targets is not None else (
-                bool(rec.get("doi")) and rec.get("doi_verified") != "verified" and (
-                    lid in added_ids or lid in updated_ids or "arxiv" in (rec.get("sources") or []) or bool(rec.get("eprint"))
-                )
-            )
-            if should:
-                doi_checks.append(_verify_record_doi(rec, key, args.timeout, fixture, catalog,
-                                                     contact_email=args.contact_email))
+            if targets is not None:
+                if lid in targets:
+                    to_verify.append(rec)
+            elif rec.get("doi_verified") != "verified" and (
+                lid in added_ids or lid in updated_ids or "arxiv" in (rec.get("sources") or [])
+                or bool(rec.get("eprint"))
+                or (not str(rec.get("doi")).lower().startswith("10.48550/arxiv.") and not rec.get("venue"))
+            ):
+                to_verify.append(rec)
+        doi_checks = _verify_records_dois(to_verify, key, args.timeout, fixture, catalog,
+                                          contact_email=args.contact_email)
 
     for rec in records:
         _score_record(rec, facets)
@@ -211,19 +319,23 @@ def _cmd_resolve(args: argparse.Namespace) -> dict[str, Any]:
     _save_session(session_path, session)
     warnings = [{"local_id": r["local_id"], "title": r["title"], "warnings": r["warnings"]} for r in records if r.get("warnings")]
     return {
-        "ok": not errors or bool(added_ids or updated_ids or doi_checks),
+        "ok": not errors or bool(added_ids or updated_ids or enriched_ids or doi_checks),
         "session_path": session_path.as_posix(), "total_candidates": len(records),
-        "added_ids": added_ids, "updated_ids": updated_ids, "doi_checks": doi_checks,
-        "warnings": warnings, "errors": errors,
+        "added_ids": added_ids, "updated_ids": updated_ids, "enriched_ids": enriched_ids,
+        "doi_checks": doi_checks, "warnings": warnings, "errors": errors,
+        "timing_seconds": round(time.monotonic() - t0, 2),
     }
 
 
 def _cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
     session_path = Path(args.session).expanduser().resolve()
     selected, missing = _select_records(load_json(session_path).get("records") or [], args.ids, args.top)
-    items = [{k: r.get(k) for k in _INSPECT_FIELDS} for r in selected]
+    fields = tuple(f for f in _split_csv(args.fields) if f in _INSPECT_FIELDS) if args.fields else _INSPECT_FIELDS
+    items = [{k: r.get(k) for k in fields} for r in selected]
     if args.format == "markdown":
-        return {"ok": True, "format": "markdown", "markdown": _format_inspect_markdown(items), "missing_ids": missing}
+        return {"ok": True, "format": "markdown",
+                "markdown": _format_inspect_markdown(items, max_abstract_chars=max(0, int(args.max_abstract_chars))),
+                "missing_ids": missing}
     return {"ok": True, "session_path": session_path.as_posix(), "count": len(items), "missing_ids": missing, "items": items}
 
 
@@ -240,14 +352,13 @@ def _cmd_export_bib(args: argparse.Namespace) -> dict[str, Any]:
     catalog = _load_venue_catalog(session.get("extra_venues") or [])
     warnings: list[str] = []
     if args.verify_dois:
-        changed = False
-        for rec in selected:
-            if rec.get("doi") and rec.get("doi_verified") != "verified":
-                res = _verify_record_doi(rec, key, args.timeout, fixture, catalog, contact_email=args.contact_email)
-                changed = True
-                if res["status"] == "mismatch":
-                    warnings.append(f"{rec['local_id']}: rejected mismatched DOI '{res['doi']}'")
-        if changed:
+        to_verify = [rec for rec in selected if rec.get("doi") and rec.get("doi_verified") != "verified"]
+        if to_verify:
+            checks = _verify_records_dois(to_verify, key, args.timeout, fixture, catalog,
+                                          contact_email=args.contact_email)
+            for res in checks:
+                if res.get("status") == "mismatch":
+                    warnings.append(f"{res['local_id']}: rejected mismatched DOI '{res['doi']}'")
             session["records"] = records
             _save_session(session_path, session)
 
@@ -295,18 +406,40 @@ def _run_subcommand(argv: list[str]) -> int:
     p_setup = sub.add_parser("setup", help="Save OpenAlex API key and/or CrossRef contact email outside any repo.")
     p_setup.add_argument("--openalex-key", nargs="?", const="", default=None, metavar="KEY")
     p_setup.add_argument("--contact-email", nargs="?", const="", default=None, metavar="EMAIL")
+    p_setup.add_argument("--check", action="store_true", help="Verify saved credentials immediately after setup.")
+    p_setup.add_argument("--timeout", type=int, default=15)
+    p_setup.add_argument("--offline-fixture", help="JSON file with canned API payloads (testing).")
 
     p_harvest = sub.add_parser("harvest", help="Run arXiv+OpenAlex search from a plan JSON (requires setup gate).")
     p_harvest.add_argument("--plan", required=True, help="Path to plan JSON, @path, or '-' for stdin.")
     p_harvest.add_argument("--session", help="Explicit session JSON path (defaults to temp dir).")
     p_harvest.add_argument("--top", type=int, default=60, help="Number of compact candidates to print.")
+    p_harvest.add_argument("--format", choices=("json", "tsv"), default="json")
     _add_api_args(p_harvest)
+
+    p_list = sub.add_parser("list", help="Filter and view candidates inside an existing session.")
+    p_list.add_argument("--session", required=True, help="Session JSON path.")
+    p_list.add_argument("--tier", help="Comma-separated venue tiers (e.g. ccf_a,top_ai,preprint).")
+    p_list.add_argument("--status", help="Comma-separated venue statuses (e.g. accepted_main,preprint).")
+    p_list.add_argument("--min-score", type=float)
+    p_list.add_argument("--year-from", type=int)
+    p_list.add_argument("--year-to", type=int)
+    p_list.add_argument("--venue-year-from", type=int)
+    p_list.add_argument("--venue-year-to", type=int)
+    p_list.add_argument("--keyword", help="Case-insensitive substring match over title, abstract, comment, venue.")
+    p_list.add_argument("--include-artifacts", action="store_true", help="Include repository dataset/artifact rows.")
+    p_list.add_argument("--sort-by", choices=("score", "date", "citations"), default="score")
+    p_list.add_argument("--offset", type=int, default=0)
+    p_list.add_argument("--limit", type=int, default=60)
+    p_list.add_argument("--format", choices=("json", "tsv"), default="json")
 
     p_resolve = sub.add_parser("resolve", help="Resolve IDs/DOIs/web records into a session and cross-check DOIs.")
     p_resolve.add_argument("--session", help="Session JSON path (creates a new temp session if omitted).")
     p_resolve.add_argument("--arxiv-ids", help="Comma-separated arXiv IDs.")
-    p_resolve.add_argument("--dois", help="Comma-separated DOIs (OpenAlex then CrossRef Polite Pool fallback).")
+    p_resolve.add_argument("--dois", help="Comma-separated DOIs (OpenAlex batch with CrossRef Polite Pool fallback).")
     p_resolve.add_argument("--web-records", help="JSON file, @path, or '-' with verified web records.")
+    p_resolve.add_argument("--enrich", action="store_true", help="Cross-enrich single-source records via OpenAlex/arXiv.")
+    p_resolve.add_argument("--enrich-ids", help="Optional CSV of local_ids to restrict --enrich.")
     p_resolve.add_argument("--verify-dois", action="store_true", help="Check DOI titles against record titles.")
     p_resolve.add_argument("--verify-ids", help="Optional CSV of local_ids to restrict --verify-dois.")
     _add_api_args(p_resolve)
@@ -315,6 +448,8 @@ def _run_subcommand(argv: list[str]) -> int:
     p_inspect.add_argument("--session", required=True, help="Session JSON path.")
     p_inspect.add_argument("--ids", help="Comma-separated local_ids (e.g. P001,P004).")
     p_inspect.add_argument("--top", type=int, help="Inspect top-N papers by score when --ids is omitted.")
+    p_inspect.add_argument("--fields", help="Optional CSV of fields to include (JSON output).")
+    p_inspect.add_argument("--max-abstract-chars", type=int, default=0, help="Truncate abstracts in markdown view (0 = full).")
     p_inspect.add_argument("--format", choices=("json", "markdown"), default="json")
 
     p_export = sub.add_parser("export-bib", help="Export provenance-tagged BibTeX for selected local_ids.")
@@ -330,8 +465,10 @@ def _run_subcommand(argv: list[str]) -> int:
         dispatch = {
             "check": lambda: _handle_check_pipeline(args.openalex_api_key, args.contact_email, args.timeout,
                                                     _load_fixture(args.offline_fixture)),
-            "setup": lambda: _handle_setup(args.openalex_key, args.contact_email),
+            "setup": lambda: _handle_setup(args.openalex_key, args.contact_email, check=args.check,
+                                           timeout=args.timeout, fixture=_load_fixture(args.offline_fixture)),
             "harvest": lambda: _cmd_harvest(args),
+            "list": lambda: _cmd_list(args),
             "resolve": lambda: _cmd_resolve(args),
             "inspect": lambda: _cmd_inspect(args),
             "export-bib": lambda: _cmd_export_bib(args),
@@ -340,6 +477,21 @@ def _run_subcommand(argv: list[str]) -> int:
     except Exception as exc:  # noqa: BLE001 - CLI boundary
         print_json({"ok": False, "error": str(exc)})
         return 1
+    if args.command == "harvest" and args.format == "tsv" and payload.get("ok"):
+        st = payload.get("stats") or {}
+        headers = [
+            f"# session_path: {payload['session_path']}",
+            f"# total_candidates: {payload['total_candidates']} | returned: {payload['returned_count']} | filtered_artifacts: {st.get('filtered_artifacts', 0)} | timing_s: {json.dumps(payload.get('timing_seconds') or {})}",
+            f"# tiers: {json.dumps(st.get('venue_tier_counts') or {})} | statuses: {json.dumps(st.get('venue_status_counts') or {})} | errors: {json.dumps(st.get('errors') or {})}",
+        ]
+        print(_format_compact_tsv(payload.get("candidates") or [], headers))
+        return 0
+    if args.command == "list" and args.format == "tsv" and payload.get("ok"):
+        headers = [
+            f"# matched: {payload['matched_count']}/{payload['total_in_session']} | offset: {payload['offset']} | returned: {payload['returned_count']}",
+        ]
+        print(_format_compact_tsv(payload.get("candidates") or [], headers))
+        return 0
     if args.command == "inspect" and args.format == "markdown":
         print(payload.get("markdown", ""))
         if payload.get("missing_ids"):

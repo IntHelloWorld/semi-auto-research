@@ -139,7 +139,9 @@
       "tier": "ccf_a",
       "domain": "nlp",
       "aliases": [
-        "Annual Meeting of the Association for Computational Linguistics"
+        "Annual Meeting of the Association for Computational Linguistics",
+        "Proceedings of the conference - Association for Computational Linguistics. Meeting",
+        "Association for Computational Linguistics. Meeting"
       ],
       "case_sensitive_aliases": [
         "ACL"
@@ -462,6 +464,97 @@
       "aliases": [
         "TMLR",
         "Transactions on Machine Learning Research"
+      ]
+    },
+    {
+      "canonical": "ACM MM",
+      "tier": "ccf_a",
+      "domain": "mm",
+      "aliases": [
+        "ACM MM",
+        "ACM Multimedia",
+        "ACM International Conference on Multimedia",
+        "International Conference on Multimedia"
+      ]
+    },
+    {
+      "canonical": "CAV",
+      "tier": "ccf_a",
+      "domain": "se",
+      "aliases": [
+        "Computer Aided Verification",
+        "International Conference on Computer Aided Verification"
+      ],
+      "case_sensitive_aliases": [
+        "CAV"
+      ]
+    },
+    {
+      "canonical": "TOPLAS",
+      "tier": "ccf_a",
+      "domain": "pl",
+      "aliases": [
+        "TOPLAS",
+        "ACM TOPLAS",
+        "ACM Transactions on Programming Languages and Systems",
+        "Transactions on Programming Languages and Systems"
+      ]
+    },
+    {
+      "canonical": "TKDE",
+      "tier": "ccf_a",
+      "domain": "db",
+      "aliases": [
+        "IEEE TKDE",
+        "IEEE Transactions on Knowledge and Data Engineering",
+        "Transactions on Knowledge and Data Engineering"
+      ],
+      "case_sensitive_aliases": [
+        "TKDE"
+      ]
+    },
+    {
+      "canonical": "TOIS",
+      "tier": "ccf_a",
+      "domain": "ir",
+      "aliases": [
+        "ACM TOIS",
+        "ACM Transactions on Information Systems",
+        "Transactions on Information Systems"
+      ],
+      "case_sensitive_aliases": [
+        "TOIS"
+      ]
+    },
+    {
+      "canonical": "SIGGRAPH",
+      "tier": "ccf_a",
+      "domain": "cg",
+      "aliases": [
+        "SIGGRAPH",
+        "ACM SIGGRAPH",
+        "ACM Transactions on Graphics"
+      ],
+      "case_sensitive_aliases": [
+        "TOG"
+      ]
+    },
+    {
+      "canonical": "SC",
+      "tier": "ccf_a",
+      "domain": "sys",
+      "aliases": [
+        "International Conference for High Performance Computing, Networking, Storage and Analysis",
+        "Supercomputing Conference"
+      ]
+    },
+    {
+      "canonical": "ECCV",
+      "tier": "top_ai",
+      "domain": "ai",
+      "aliases": [
+        "ECCV",
+        "European Conference on Computer Vision"
       ]
     }
   ]

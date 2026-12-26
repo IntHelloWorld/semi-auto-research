@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import json
 import re
@@ -175,6 +176,7 @@ def verify_bib_file(path: Path, require_provenance: bool = True, allow_empty: bo
     keys: list[str] = [e["key"] for e in entries if e["type"] not in _NON_CITABLE]
     errors += [f"Duplicate citation key '{k}'" for k in sorted({k for k in keys if keys.count(k) > 1})]
     checked = 0
+    online_jobs: list[tuple[str, dict[str, str]]] = []
     for entry in entries:
         key, fields, prov = entry["key"], entry["fields"], entry["provenance"]
         if entry["type"] in _NON_CITABLE or (only_keys is not None and key not in only_keys):
@@ -191,15 +193,28 @@ def verify_bib_file(path: Path, require_provenance: bool = True, allow_empty: bo
         elif prov != "user_provided" and not any(fields.get(f) for f in LOCATOR_FIELDS):
             sink.append(f"Entry '{key}' (verified_via: {prov}) needs a locator field: {', '.join(LOCATOR_FIELDS)}")
         if online and prov != "user_provided":
-            try:
-                remote, ref = _fetch_remote_title(fields, timeout)
-            except Exception as exc:  # noqa: BLE001 - network is best-effort
-                warnings.append(f"Entry '{key}': online check failed ({exc})")
-                continue
-            if remote is None:
-                warnings.append(f"Entry '{key}': cannot verify online ({ref})")
-            elif difflib.SequenceMatcher(None, _norm_title(remote), _norm_title(fields.get("title", ""))).ratio() < 0.9:
-                errors.append(f"Entry '{key}': title does not match {ref} ('{remote}')")
+            online_jobs.append((key, fields))
+
+    def _check_one(job: tuple[str, dict[str, str]]) -> tuple[str, dict[str, str], str | None, str | None, Exception | None]:
+        jkey, jfields = job
+        try:
+            remote, ref = _fetch_remote_title(jfields, timeout)
+            return jkey, jfields, remote, ref, None
+        except Exception as exc:  # noqa: BLE001 - network is best-effort
+            return jkey, jfields, None, None, exc
+
+    if len(online_jobs) > 1:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes = list(pool.map(_check_one, online_jobs))
+    else:
+        outcomes = [_check_one(job) for job in online_jobs]
+    for key, fields, remote, ref, exc in outcomes:
+        if exc is not None:
+            warnings.append(f"Entry '{key}': online check failed ({exc})")
+        elif remote is None:
+            warnings.append(f"Entry '{key}': cannot verify online ({ref})")
+        elif difflib.SequenceMatcher(None, _norm_title(remote), _norm_title(fields.get("title", ""))).ratio() < 0.9:
+            errors.append(f"Entry '{key}': title does not match {ref} ('{remote}')")
     if checked == 0 and not allow_empty and only_keys is None:
         errors.append(f"No BibTeX entries found in {path.name}")
     return {"ok": not errors, "bib_path": path.as_posix(), "entry_count": len(keys),

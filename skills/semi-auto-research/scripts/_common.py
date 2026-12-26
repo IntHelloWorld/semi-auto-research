@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import math
 import operator
 import os
 import re
+import ssl
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -195,16 +198,31 @@ def resolve_contact_email(explicit: str | None = None) -> tuple[str | None, str]
     return None, "none"
 
 
+_TRANSIENT_HTTP_CODES = frozenset({500, 502, 503, 504})
+
+
 def http_get(url: str, timeout: int, accept: str = "application/json",
-             headers: dict[str, str] | None = None) -> str:
+             headers: dict[str, str] | None = None, retries: int = 1) -> str:
     email, _ = resolve_contact_email()
     user_agent = f"SemiAutoResearch/1.0 (mailto:{email})" if email else "SemiAutoResearch/1.0"
     req_headers = {"User-Agent": user_agent, "Accept": accept}
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode(resp.headers.get_content_charset() or "utf-8", errors="replace")
+    attempts = max(1, retries + 1)
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode(resp.headers.get_content_charset() or "utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code not in _TRANSIENT_HTTP_CODES or attempt + 1 >= attempts:
+                raise
+            time.sleep(0.6)
+        except (http.client.HTTPException, TimeoutError, ssl.SSLError, urllib.error.URLError):
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(0.6)
+    raise RuntimeError("http_get exhausted attempts unexpectedly")
 
 
 def user_config_path() -> Path:
