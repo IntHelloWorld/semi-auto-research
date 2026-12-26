@@ -58,7 +58,7 @@ description: >-
 | `status.py` | Dashboard and recommended next action. |
 | `init_repo.py` | Scaffold a repository (never overwrites existing files). |
 | `new_version.py` | Pass a gate (`--approve-current`) or create the next version (`--reason` when superseding). |
-| `lit_search.py` | DBLP/arXiv/OpenAlex/CrossRef search → provenance BibTeX (`--out-bib … --append` deduplicates). |
+| `lit_search.py` | arXiv + OpenAlex API search, exact ID/DOI lookup, and guided OpenAlex API key setup (`--out-bib … --append` deduplicates). |
 | `verify_bib.py` | BibTeX syntax, duplicates, provenance, locators; `--online` re-checks titles via DOI/arXiv. |
 | `register_run.py` | Record a run, auto-evaluate circuit breakers, hash artifacts, enforce retry/dirty/freeze rules. |
 | `validate_contract.py` | Stage contracts, approval locks, citations, traceability, macro freshness. |

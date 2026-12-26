@@ -52,7 +52,12 @@ CODE_EXTENSIONS = frozenset({
     ".json", ".toml", ".yaml", ".yml", ".cfg", ".ini", ".cmake", ".mk",
 })
 
-VALID_PROVENANCE_SOURCES = frozenset({"dblp", "arxiv", "openalex", "crossref", "doi", "user_provided"})
+USER_CONFIG_ENV = "SEMI_AUTO_RESEARCH_CONFIG"
+OPENALEX_API_KEY_ENV = "OPENALEX_API_KEY"
+OPENALEX_SETUP_URL = "https://openalex.org/settings/api"
+VALID_PROVENANCE_SOURCES = frozenset({
+    "arxiv", "openalex", "web_search", "doi", "user_provided", "dblp", "crossref",
+})
 LOCATOR_FIELDS = ("doi", "eprint", "url")
 VALID_FEASIBILITY_VERDICTS = frozenset({"go", "conditional", "no-go", "feasible", "infeasible"})
 BLOCKING_FEASIBILITY_VERDICTS = frozenset({"no-go", "infeasible"})
@@ -165,12 +170,58 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def http_get(url: str, timeout: int, accept: str = "application/json") -> str:
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "SemiAutoResearch/1.0 (mailto:research@example.org)", "Accept": accept}
-    )
+def http_get(url: str, timeout: int, accept: str = "application/json",
+             headers: dict[str, str] | None = None) -> str:
+    req_headers = {"User-Agent": "SemiAutoResearch/1.0 (mailto:research@example.org)", "Accept": accept}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read().decode(resp.headers.get_content_charset() or "utf-8", errors="replace")
+
+
+def user_config_path() -> Path:
+    raw = os.environ.get(USER_CONFIG_ENV)
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".config" / "semi-auto-research" / "config.json"
+
+
+def load_user_config() -> dict[str, Any]:
+    path = user_config_path()
+    if not path.is_file():
+        return {}
+    try:
+        data = load_json(path)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_user_config(data: dict[str, Any]) -> Path:
+    path = user_config_path()
+    write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def resolve_openalex_api_key(explicit: str | None = None) -> tuple[str | None, str]:
+    if explicit and explicit.strip():
+        return explicit.strip(), "cli"
+    env_val = os.environ.get(OPENALEX_API_KEY_ENV)
+    if env_val and env_val.strip():
+        return env_val.strip(), "env"
+    cfg_val = load_user_config().get("openalex_api_key")
+    if isinstance(cfg_val, str) and cfg_val.strip():
+        return cfg_val.strip(), "config"
+    return None, "none"
+
+
+def mask_secret(value: str) -> str:
+    return f"{value[:4]}...{value[-4:]}" if len(value) >= 10 else "***"
 
 
 def run_cli(handler: Callable[[], dict[str, Any]]) -> int:

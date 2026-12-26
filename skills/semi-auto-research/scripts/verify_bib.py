@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import LOCATOR_FIELDS, VALID_PROVENANCE_SOURCES, http_get, read_text, run_cli  # noqa: E402
+from _common import LOCATOR_FIELDS, VALID_PROVENANCE_SOURCES, http_get, read_text, resolve_openalex_api_key, run_cli  # noqa: E402
 
 _ENTRY_RE = re.compile(r"@([a-zA-Z]+)\s*\{\s*([^,\s]+)\s*,")
 _PROVENANCE_RE = re.compile(r"verified_via\s*:\s*([a-zA-Z0-9_-]+)", re.IGNORECASE)
@@ -123,13 +123,29 @@ def _norm_title(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", re.sub(r"\\[a-zA-Z]+|[{}]", "", title).lower())
 
 
+def _fetch_doi_title(doi: str, timeout: int) -> str | None:
+    """Resolve a DOI title via OpenAlex (free single-entity lookup), falling back to CrossRef."""
+    api_key, _ = resolve_openalex_api_key()
+    oa_url = f"https://api.openalex.org/works/https://doi.org/{urllib.parse.quote(doi, safe='/')}"
+    if api_key:
+        oa_url += f"?api_key={urllib.parse.quote(api_key, safe='')}"
+    try:
+        oa = json.loads(http_get(oa_url, timeout))
+        title = oa.get("display_name") or oa.get("title")
+        if isinstance(title, str) and title.strip():
+            return title.strip()
+    except Exception:  # noqa: BLE001 - fall back to CrossRef
+        pass
+    data = json.loads(http_get(f"https://api.crossref.org/works/{urllib.parse.quote(doi)}", timeout))
+    titles = data.get("message", {}).get("title") or []
+    return titles[0] if titles else None
+
+
 def _fetch_remote_title(fields: dict[str, str], timeout: int) -> tuple[str | None, str]:
-    """Resolve the canonical title via DOI (CrossRef) or arXiv id; (None, reason) when unverifiable."""
+    """Resolve the canonical title via DOI (OpenAlex then CrossRef) or arXiv id; (None, reason) when unverifiable."""
     doi = re.sub(r"^https?://(dx\.)?doi\.org/", "", fields.get("doi", "").strip(), flags=re.IGNORECASE)
     if doi:
-        data = json.loads(http_get(f"https://api.crossref.org/works/{urllib.parse.quote(doi)}", timeout))
-        titles = data.get("message", {}).get("title") or []
-        return (titles[0] if titles else None), f"doi:{doi}"
+        return _fetch_doi_title(doi, timeout), f"doi:{doi}"
     source = fields.get("eprint", "") or (fields.get("url", "") if "arxiv.org" in fields.get("url", "") else "")
     m = _ARXIV_ID_RE.search(source)
     if not m:

@@ -13,8 +13,10 @@ software engineering. The skill lives in [`skills/semi-auto-research/`](skills/s
   every run; a falsified run halts further runs and gates until the user chooses to revise the plan or pivot the idea.
 - **A tidy research repository**: six top-level directories. Heavy data and per-run outputs live in git-ignored
   `artifacts/`. Hygiene audits are `.gitignore`-aware.
-- **Traceable papers**: citations need provenance and a locator (optionally re-verified online), and paper numbers
-  come from registered runs through generated LaTeX macros.
+- **Traceable papers**: citations come from a three-source workflow (arXiv API, OpenAlex API with optional free
+  key via `OPENALEX_API_KEY` or `lit_search.py --set-openalex-key`, and harness web search), need provenance and a
+  locator (re-verified online via OpenAlex/CrossRef/arXiv), and paper numbers come from registered runs through
+  generated LaTeX macros.
 
 ```text
 <repo>/  research_state.json  docs/{ideation,plans}/vN/  src/  third_party/

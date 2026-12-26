@@ -256,93 +256,249 @@ class TestCore(Base):
         self.assertNotEqual(_common.content_digest(doc), digest)
 
     def test_literature_search_and_bib_verification(self) -> None:
-        fixture = self.tmp / "fixture.json"
-        write(fixture, json.dumps({
-            "dblp": {"result": {"hits": {"hit": [
-                {"@id": "d1", "info": {"title": "R&D 100% Cost_Model Study.", "type": "Journal Articles",
-                                       "authors": {"author": [{"text": "Ana Lee"}]}, "year": "2024",
-                                       "venue": "IEEE TSE", "doi": "10.1109/x"}},
-                {"@id": "d2", "info": {"title": "Conference Tool", "type": "Conference and Workshop Papers",
-                                       "authors": {"author": {"text": "Bob Ray"}}, "year": "2024", "venue": "ICSE",
-                                       "ee": "https://doi.org/10.1145/y"}},
-                {"@id": "d3", "info": {"title": "Informal Note", "type": "Informal Publications",
-                                       "authors": {"author": [{"text": "Jörg Müller"}]}, "year": "2023",
-                                       "venue": "CoRR", "ee": "https://arxiv.org/abs/2301.1"}},
-            ]}}},
-            "arxiv": ('<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry>'
-                      "<id>http://arxiv.org/abs/2502.12345v2</id><published>2025-02-01T00:00:00Z</published>"
-                      "<title>Neural Patch Filtering</title><author><name>Lin Chen</name></author></entry></feed>"),
-            "openalex": {"results": [{"id": "https://openalex.org/W9", "display_name": "Dynamic Slicing Revisited",
-                                      "publication_year": 2023, "doi": "https://doi.org/10.1000/xyz",
-                                      "type": "article", "authorships": [{"author": {"display_name": "Mark Kim"}}]}]},
-            "crossref": {"message": {"items": [
-                {"DOI": "10.1109/x", "type": "journal-article", "title": ["R&D 100% Cost_Model Study"],
-                 "author": [{"given": "Ana", "family": "Lee"}], "issued": {"date-parts": [[2024]]}},
-                {"DOI": "10.1145/z", "type": "proceedings-article", "title": ["Fresh Workshop Paper"],
-                 "author": [{"given": "Eve", "family": "Wu"}], "issued": {"date-parts": [[2025]]},
-                 "container-title": ["ASE"]},
-            ]}},
-        }))
-        out = self.tmp / "out.bib"
-        res = self.ok("lit_search.py", "--query", "x", "--sources", "dblp,arxiv,openalex",
-                      "--offline-fixture", fixture, "--out-bib", out)
-        self.assertEqual(res["count"], 5)
-        text = out.read_text(encoding="utf-8")
-        self.assertIn(r"title = {R\&D 100\% Cost\_Model Study}", text)
-        self.assertIn("@article{lee2024", text)
-        self.assertIn("@inproceedings{ray2024conference", text)
-        self.assertIn("@misc{muller2023informal", text)
-        self.assertIn("eprint = {2502.12345}", text)
-        self.ok("verify_bib.py", "--bib", out, "--require-provenance")
-
-        res = self.ok("lit_search.py", "--query", "x", "--sources", "crossref", "--offline-fixture", fixture,
-                      "--out-bib", out, "--append")
-        self.assertEqual(res["count"], 1)  # duplicate title skipped
-        text = out.read_text(encoding="utf-8")
-        self.assertEqual(text.count("Cost\\_Model"), 1)
-        self.assertIn("@inproceedings{wu2025fresh", text)
-        self.ok("verify_bib.py", "--bib", out, "--require-provenance")
-
-        used: set[str] = set()
-        keys = [lit_search._make_key(["Alice Smith"], "2024", "Fault Repair", used) for _ in range(30)]
-        self.assertEqual(len(set(keys)), 30)
-        self.assertTrue(all(k.isalnum() for k in keys))
-
-        bad_cases = {
-            "unverified": ("@article{a1, title={T}, author={A}, year={2024}, doi={1}}\n", "verified_via"),
-            "blank_gap": ("% verified_via: dblp\n\n@article{a2, title={T}, author={A}, year={2024}, doi={1}}\n",
-                          "adjacent"),
-            "duplicate": ("% verified_via: doi\n@article{k, title={A}, author={B}, year={1}, doi={1}}\n"
-                          "% verified_via: doi\n@article{k, title={C}, author={D}, year={2}, doi={2}}\n", "Duplicate"),
-            "no_locator": ("% verified_via: dblp\n@article{a3, title={T}, author={A}, year={2024}}\n", "locator"),
-        }
-        for name, (content, needle) in bad_cases.items():
-            path = self.tmp / f"{name}.bib"
-            write(path, content)
-            self.fail("verify_bib.py", "--bib", path, "--require-provenance", contains=needle)
-        user_bib = self.tmp / "user.bib"
-        write(user_bib, "% verified_via: user_provided\n@book{b1, title={T}, author={A}, year={2020}}\n")
-        self.ok("verify_bib.py", "--bib", user_bib, "--require-provenance")
-
-        good = self.tmp / "good.bib"
-        write(good, BIB)
-        original = verify_bib._fetch_remote_title
+        cfg_file = self.tmp / "user_config.json"
+        old_cfg = os.environ.get(_common.USER_CONFIG_ENV)
+        old_key = os.environ.pop(_common.OPENALEX_API_KEY_ENV, None)
+        os.environ[_common.USER_CONFIG_ENV] = str(cfg_file)
         try:
-            verify_bib._fetch_remote_title = lambda fields, timeout: (fields["title"], "doi:x")
-            self.assertTrue(verify_bib.verify_bib_file(good, online=True)["ok"])
-            verify_bib._fetch_remote_title = lambda fields, timeout: ("A Totally Different Paper", "doi:x")
-            res = verify_bib.verify_bib_file(good, online=True)
-            self.assertFalse(res["ok"])
-            self.assertIn("does not match", res["errors"][0])
+            # Query builder & normalization checks
+            self.assertEqual(
+                lit_search._build_arxiv_query('"agent skill" repair', "title", ["cs.SE", "cs.AI"]),
+                '(ti:"agent skill" AND ti:repair) AND (cat:cs.SE OR cat:cs.AI)',
+            )
+            self.assertEqual(lit_search._build_arxiv_query('ti:"skill"', "raw", []), 'ti:"skill"')
+            oa_url = lit_search._build_openalex_url(
+                "agent skill", "title_and_abstract", 2026, 2026, "ICSE", "citations", 2, 10, "key123"
+            )
+            self.assertIn("title_and_abstract.search:agent+skill", oa_url)
+            self.assertIn("from_publication_date:2026-01-01", oa_url)
+            self.assertIn("to_publication_date:2026-12-31", oa_url)
+            self.assertIn("primary_location.source.display_name.search:ICSE", oa_url)
+            self.assertIn("sort=cited_by_count:desc", oa_url)
+            self.assertIn("page=2", oa_url)
+            self.assertIn("api_key=key123", oa_url)
+            self.assertEqual(lit_search._normalize_arxiv_id("https://arxiv.org/abs/2610.11858v2"), "2610.11858")
+            self.assertEqual(lit_search._normalize_doi("https://doi.org/10.1145/12345"), "10.1145/12345")
 
-            def offline(fields: dict, timeout: int) -> tuple:
-                raise OSError("offline")
-            verify_bib._fetch_remote_title = offline
-            res = verify_bib.verify_bib_file(good, online=True)
-            self.assertTrue(res["ok"])
-            self.assertIn("online check failed", res["warnings"][0])
+            # OpenAlex key onboarding: unconfigured -> check -> set -> masked -> precedence
+            chk_missing = self.fail("lit_search.py", "--check-openalex", contains="openalex.org/settings/api")
+            self.assertTrue(chk_missing.get("needs_api_key"))
+            self.assertFalse(chk_missing.get("configured"))
+
+            raw_secret = "oa_test_secret_987654"
+            set_res = self.ok("lit_search.py", "--set-openalex-key", raw_secret)
+            self.assertEqual(set_res["masked_key"], "oa_t...7654")
+            self.assertNotIn(raw_secret, json.dumps(set_res))
+            self.assertEqual(_common.resolve_openalex_api_key()[1], "config")
+            os.environ[_common.OPENALEX_API_KEY_ENV] = "env_secret_value_1234"
+            self.assertEqual(_common.resolve_openalex_api_key()[1], "env")
+            self.assertEqual(_common.resolve_openalex_api_key("cli_secret_value_5678"), ("cli_secret_value_5678", "cli"))
+            os.environ.pop(_common.OPENALEX_API_KEY_ENV)
+
+            fixture = self.tmp / "fixture.json"
+            arxiv_xml_p1 = (
+                '<?xml version="1.0"?>'
+                '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">'
+                "<entry>"
+                "<id>http://arxiv.org/abs/2610.12345v2</id>"
+                "<published>2026-10-08T00:00:00Z</published>"
+                "<title>Neural Patch Filtering</title>"
+                "<summary>Filters bad\n  patches quickly.</summary>"
+                "<arxiv:comment>Accepted at ICSE 2027</arxiv:comment>"
+                "<arxiv:doi>10.1145/999999</arxiv:doi>"
+                '<category term="cs.SE"/>'
+                "<author><name>Lin Chen</name></author>"
+                "</entry>"
+                "<entry>"
+                "<id>http://arxiv.org/abs/2023.00001v1</id>"
+                "<published>2023-05-01T00:00:00Z</published>"
+                "<title>Old Paper Outside Filter</title>"
+                "<summary>Too old.</summary>"
+                "<author><name>Old Author</name></author>"
+                "</entry>"
+                "</feed>"
+            )
+            arxiv_id_xml = (
+                '<?xml version="1.0"?>'
+                '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">'
+                "<entry>"
+                "<id>http://arxiv.org/abs/2611.26256v1</id>"
+                "<published>2026-11-19T00:00:00Z</published>"
+                "<title>SkillBridge Repair</title>"
+                "<summary>Cross-OS repair.</summary>"
+                "<arxiv:comment>Accepted at ICSE 2027</arxiv:comment>"
+                "<author><name>Anjie Xu</name></author>"
+                "</entry>"
+                "</feed>"
+            )
+            oa_work_1 = {
+                "id": "https://openalex.org/W9",
+                "display_name": "R&D 100% Cost_Model Study",
+                "publication_year": 2026,
+                "publication_date": "2026-04-12",
+                "doi": "https://doi.org/10.1000/xyz",
+                "type": "article",
+                "cited_by_count": 42,
+                "primary_location": {
+                    "source": {"display_name": "IEEE TSE"},
+                    "landing_page_url": "https://arxiv.org/abs/2604.00099v1",
+                },
+                "abstract_inverted_index": {"Fast": [0], "cost": [1], "model.": [2]},
+                "authorships": [{"author": {"display_name": "Ana Lee"}}],
+            }
+            oa_work_doi = {
+                "id": "https://openalex.org/W42",
+                "display_name": "Conference Tool",
+                "publication_year": 2026,
+                "publication_date": "2026-06-01",
+                "doi": "https://doi.org/10.1145/y",
+                "type": "proceedings-article",
+                "cited_by_count": 7,
+                "primary_location": {"source": {"display_name": "ICSE"}},
+                "abstract_inverted_index": {"Tool": [0], "paper.": [1]},
+                "authorships": [{"author": {"display_name": "Bob Ray"}}],
+            }
+            write(fixture, json.dumps({
+                "arxiv": [arxiv_xml_p1],
+                "arxiv_ids": arxiv_id_xml,
+                "openalex": {"results": [oa_work_1]},
+                "dois": {"10.1145/y": oa_work_doi},
+                "rate_limit": {"daily_budget_usd": 1.0, "daily_remaining_usd": 0.99},
+            }))
+
+            chk_ok = self.ok("lit_search.py", "--check-openalex", "--offline-fixture", fixture)
+            self.assertTrue(chk_ok["configured"])
+            self.assertEqual(chk_ok["masked_key"], "oa_t...7654")
+            self.assertEqual(chk_ok["rate_limit"]["daily_remaining_usd"], 0.99)
+            self.assertNotIn(raw_secret, json.dumps(chk_ok))
+
+            out = self.tmp / "out.bib"
+            res = self.ok(
+                "lit_search.py", "--query", "patch", "--sources", "arxiv,openalex",
+                "--year-from", "2026", "--offline-fixture", fixture, "--out-bib", out,
+            )
+            self.assertEqual(res["count"], 2)  # old 2023 arXiv entry filtered out
+            self.assertTrue(res["openalex_key_configured"])
+            arxiv_rec = next(r for r in res["results"] if r["source"] == "arxiv")
+            self.assertEqual(arxiv_rec["comment"], "Accepted at ICSE 2027")
+            self.assertEqual(arxiv_rec["summary"], "Filters bad patches quickly.")
+            self.assertEqual(arxiv_rec["categories"], ["cs.SE"])
+            self.assertEqual(arxiv_rec["published"], "2026-10-08")
+            self.assertEqual(arxiv_rec["doi"], "10.1145/999999")
+            oa_rec = next(r for r in res["results"] if r["source"] == "openalex")
+            self.assertEqual(oa_rec["summary"], "Fast cost model.")
+            self.assertEqual(oa_rec["cited_by_count"], 42)
+            self.assertEqual(oa_rec["venue"], "IEEE TSE")
+            self.assertEqual(oa_rec["eprint"], "2604.00099")
+            text = out.read_text(encoding="utf-8")
+            self.assertIn(r"title = {R\&D 100\% Cost\_Model Study}", text)
+            self.assertIn("@article{lee2026", text)
+            self.assertIn("eprint = {2610.12345}", text)
+            self.ok("verify_bib.py", "--bib", out, "--require-provenance")
+
+            # Exact arXiv ID and DOI lookup + deduplicated append
+            res2 = self.ok(
+                "lit_search.py", "--arxiv-ids", "2611.26256", "--dois", "10.1145/y",
+                "--offline-fixture", fixture, "--out-bib", out, "--append",
+            )
+            self.assertEqual(res2["count"], 2)
+            self.assertIn("@inproceedings{ray2026conference", out.read_text(encoding="utf-8"))
+            res_dup = self.ok(
+                "lit_search.py", "--dois", "10.1145/y",
+                "--offline-fixture", fixture, "--out-bib", out, "--append",
+            )
+            self.assertEqual(res_dup["count"], 0)
+            self.ok("verify_bib.py", "--bib", out, "--require-provenance")
+
+            # Unconfigured OpenAlex 429 emits structured setup hint
+            cfg_file.unlink()
+            f429 = self.tmp / "f429.json"
+            write(f429, json.dumps({"errors": {"openalex_429": True}}))
+            res429 = self.fail("lit_search.py", "--query", "x", "--sources", "openalex", "--offline-fixture", f429)
+            self.assertFalse(res429["openalex_key_configured"])
+            self.assertEqual(res429["setup_hints"][0]["setup_url"], _common.OPENALEX_SETUP_URL)
+            self.assertTrue(res429["setup_hints"][0]["needs_api_key"])
+
+            used: set[str] = set()
+            keys = [lit_search._make_key(["Alice Smith"], "2024", "Fault Repair", used) for _ in range(30)]
+            self.assertEqual(len(set(keys)), 30)
+            self.assertTrue(all(k.isalnum() for k in keys))
+
+            bad_cases = {
+                "unverified": ("@article{a1, title={T}, author={A}, year={2024}, doi={1}}\n", "verified_via"),
+                "blank_gap": ("% verified_via: openalex\n\n@article{a2, title={T}, author={A}, year={2024}, doi={1}}\n",
+                              "adjacent"),
+                "duplicate": ("% verified_via: doi\n@article{k, title={A}, author={B}, year={1}, doi={1}}\n"
+                              "% verified_via: doi\n@article{k, title={C}, author={D}, year={2}, doi={2}}\n", "Duplicate"),
+                "no_locator": ("% verified_via: web_search\n@article{a3, title={T}, author={A}, year={2024}}\n", "locator"),
+            }
+            for name, (content, needle) in bad_cases.items():
+                path = self.tmp / f"{name}.bib"
+                write(path, content)
+                self.fail("verify_bib.py", "--bib", path, "--require-provenance", contains=needle)
+
+            web_bib = self.tmp / "web.bib"
+            write(web_bib, "% verified_via: web_search\n@inproceedings{w1, title={T}, author={A}, year={2026}, url={https://example.org/p}}\n")
+            self.ok("verify_bib.py", "--bib", web_bib, "--require-provenance")
+            legacy_bib = self.tmp / "legacy.bib"
+            write(legacy_bib, "% verified_via: dblp\n@article{d1, title={T}, author={A}, year={2024}, doi={10.1/x}}\n"
+                              "% verified_via: crossref\n@article{c1, title={U}, author={B}, year={2024}, doi={10.1/y}}\n")
+            self.ok("verify_bib.py", "--bib", legacy_bib, "--require-provenance")
+            user_bib = self.tmp / "user.bib"
+            write(user_bib, "% verified_via: user_provided\n@book{b1, title={T}, author={A}, year={2020}}\n")
+            self.ok("verify_bib.py", "--bib", user_bib, "--require-provenance")
+
+            # _fetch_doi_title prefers OpenAlex and falls back to CrossRef
+            calls: list[str] = []
+            orig_http = verify_bib.http_get
+            try:
+                def fake_oa_ok(url: str, timeout: int, accept: str = "application/json", headers: dict | None = None) -> str:
+                    calls.append(url)
+                    return json.dumps({"display_name": "OA Title"})
+                verify_bib.http_get = fake_oa_ok
+                self.assertEqual(verify_bib._fetch_doi_title("10.1145/123", 5), "OA Title")
+                self.assertIn("api.openalex.org", calls[0])
+
+                calls.clear()
+                def fake_oa_fail(url: str, timeout: int, accept: str = "application/json", headers: dict | None = None) -> str:
+                    calls.append(url)
+                    if "openalex.org" in url:
+                        raise OSError("oa down")
+                    return json.dumps({"message": {"title": ["CR Fallback Title"]}})
+                verify_bib.http_get = fake_oa_fail
+                self.assertEqual(verify_bib._fetch_doi_title("10.1145/123", 5), "CR Fallback Title")
+                self.assertEqual(len(calls), 2)
+                self.assertIn("api.openalex.org", calls[0])
+                self.assertIn("api.crossref.org", calls[1])
+            finally:
+                verify_bib.http_get = orig_http
+
+            good = self.tmp / "good.bib"
+            write(good, BIB)
+            original = verify_bib._fetch_remote_title
+            try:
+                verify_bib._fetch_remote_title = lambda fields, timeout: (fields["title"], "doi:x")
+                self.assertTrue(verify_bib.verify_bib_file(good, online=True)["ok"])
+                verify_bib._fetch_remote_title = lambda fields, timeout: ("A Totally Different Paper", "doi:x")
+                res = verify_bib.verify_bib_file(good, online=True)
+                self.assertFalse(res["ok"])
+                self.assertIn("does not match", res["errors"][0])
+
+                def offline(fields: dict, timeout: int) -> tuple:
+                    raise OSError("offline")
+                verify_bib._fetch_remote_title = offline
+                res = verify_bib.verify_bib_file(good, online=True)
+                self.assertTrue(res["ok"])
+                self.assertIn("online check failed", res["warnings"][0])
+            finally:
+                verify_bib._fetch_remote_title = original
         finally:
-            verify_bib._fetch_remote_title = original
+            if old_cfg is None:
+                os.environ.pop(_common.USER_CONFIG_ENV, None)
+            else:
+                os.environ[_common.USER_CONFIG_ENV] = old_cfg
+            if old_key is not None:
+                os.environ[_common.OPENALEX_API_KEY_ENV] = old_key
 
 
 class TestGatesAndRuns(Base):
